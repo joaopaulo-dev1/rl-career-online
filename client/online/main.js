@@ -76,7 +76,7 @@ const log = (...a) => console.log('[online]', ...a);
 
 // ---------- persistence ----------
 function loadSettings() {
-  try { settings = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')); } catch { settings = {}; }
+  try { settings = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8').replace(/^\uFEFF/, '')); } catch { settings = {}; }
 }
 function saveSettings() {
   fs.mkdirSync(dir, { recursive: true });
@@ -138,7 +138,7 @@ function openRoom() {
       log('room not opened:', e.message);
       emit('state', state());
     });
-    server.listen(ROOM_PORT, '0.0.0.0', () => { room.up = true; log('room open on port', ROOM_PORT); connect(); });
+    server.listen(ROOM_PORT, '0.0.0.0', () => { room.up = true; log('room open on port', ROOM_PORT); if (!activeTargetUrl()) connect(); });
   } catch (e) { room.error = e.message; log('room not opened:', e.message); }
 }
 
