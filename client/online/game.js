@@ -285,14 +285,18 @@ function localAddrs() {
   return list.sort((a, b) => b.score - a.score);
 }
 
-function directHostCandidates(hostAddrs) {
+const isVpnIp = (ip) => /^(25\.|26\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(String(ip || ''));
+
+function directHostCandidates(hostAddrs, { includeVpn = true } = {}) {
   const theirs = (Array.isArray(hostAddrs) ? hostAddrs : []).map(String).filter((ip) => IPV4.test(ip) && !ip.startsWith('169.254.'));
   const hits = [];
   for (const mine of localAddrs()) {
     if (!IPV4.test(mine.address) || !IPV4.test(mine.netmask)) continue;
+    if (!includeVpn && isVpnIp(mine.address)) continue;
     const mask = ipNum(mine.netmask);
     if (!mask) continue;
     for (const ip of theirs) {
+      if (!includeVpn && isVpnIp(ip)) continue;
       if (ip !== mine.address && (ipNum(ip) & mask) === (ipNum(mine.address) & mask)) {
         if (!hits.includes(ip)) hits.push(ip);
       }
@@ -839,30 +843,13 @@ function ensureStartOnlineScript() {
   return script;
 }
 
-// Pre-warm RLBotServer during PREPARING so bots spawn almost instantaneously when match opens.
-async function prewarmBots() {
-  const H = hubCore();
-  if (!H?.paths?.rlbotServer || !H.machine?.python?.exe) return false;
-  const script = ensureStartOnlineScript();
-  const env = { ...(H.rlbotEnv ? H.rlbotEnv() : process.env), RLO_HUB_RLBOT: path.dirname(H.paths.startMatch) };
-  const r = await execFileAsync(H.machine.python.exe, [script, '--prewarm', H.paths.rlbotServer], { env, timeout: 15000 });
-  return r.ok;
-}
-
-// Gracefully stops active bot processes between consecutive games without leaking child processes.
-async function stopCareerBots() {
-  const H = hubCore();
-  if (!H?.paths?.rlbotServer || !H.machine?.python?.exe) return;
-  const script = ensureStartOnlineScript();
-  const env = { ...(H.rlbotEnv ? H.rlbotEnv() : process.env), RLO_HUB_RLBOT: path.dirname(H.paths.startMatch) };
-  await execFileAsync(H.machine.python.exe, [script, '--stop'], { env, timeout: 8000 });
-}
-
-// Full process-tree cleanup (/T kills orphaned ONNX python/GGLBot children!) on series exit/abort.
+// Full process-tree cleanup (/T kills orphaned ONNX python/GGLBot children!) between games & on series exit.
 async function killRlbotTree() {
-  await stopCareerBots().catch(() => {});
   await execFileAsync('taskkill', ['/T', '/F', '/IM', 'RLBotServer.exe']);
 }
+
+async function prewarmBots() { return true; }
+async function stopCareerBots() { await killRlbotTree(); }
 
 async function spawnCareerBots(cars) {
   const H = hubCore();
@@ -1018,6 +1005,8 @@ async function hostMatch(scrim, game, bots, current, remote = { blue: [], humans
   // PARALLEL ENTRY: notify guest/mates right now so they load the map WHILE career bots initialize!
   if (typeof onLanReady === 'function') await onLanReady();
 
+  // Start a clean RLBotServer tree for this game so LaunchManager always attaches all bot agents cleanly.
+  await killRlbotTree();
   const spawned = await spawnCareerBots(cars);
   const allIn = await until(() => ours(matchState()) && seatBots() >= cars.length && hostOnBlue(), 20000, current, 100);
   if (!current()) return null;

@@ -1,23 +1,23 @@
-"""RL Career Online v2.0 — Fast RLBot v5 bot pre-warmer, injector & clean stopper.
+"""RL Career Online v2.0 — Reliable RLBot v5 bot spawner into a running LAN match.
 
-Modes:
-  python start_online.py <spec.json>       Spawn career bots into running LAN match (fast, no 8s fixed sleeps)
-  python start_online.py --prewarm <exe>   Ensure RLBotServer.exe is already running & listening before match opens
-  python start_online.py --stop            Gracefully stop current bots without killing RLBotServer (zero leaks)
+Usage: python start_online.py <spec.json>
+
+Always starts a clean RLBotServer (after the Hub cleans the old process tree with /T)
+so BridgeHandler cleanly attaches to the running LAN match on port 23233 and
+LaunchManager starts all career bot agents reliably without hanging or freezing.
 """
 
 import os
 import sys
 import time
-from pathlib import Path
 
 sys.path.insert(0, os.environ["RLO_HUB_RLBOT"])
 
 import rlbot.flat as flat  # noqa: E402
 import start_match  # noqa: E402
 
-NEW_SERVER_BRIDGE_POLL_S = 1.2
-DRAIN_MS = 0.6
+BRIDGE_ATTACH_S = 2.2
+SETTLE_DRAIN_S = 2.5
 
 
 class _Flat:
@@ -32,10 +32,10 @@ class _Flat:
         return flat.MatchConfiguration(*args, **kwargs)
 
 
-def _settle_fast(mm):
-    """Drain RLBotServer messages briefly after ContinueAndSpawn so the outbound
-    FlatBuffers queue never overflows, then return cleanly so the Hub verifies cars."""
-    deadline = time.monotonic() + DRAIN_MS
+def _settle_and_drain(mm):
+    """Give RLBotServer time to launch all bot processes while draining incoming
+    FlatBuffers messages so the outbound queue never overflows."""
+    deadline = time.monotonic() + SETTLE_DRAIN_S
     iface = getattr(mm, "rlbot_interface", None)
     while time.monotonic() < deadline:
         try:
@@ -44,16 +44,15 @@ def _settle_fast(mm):
         except Exception:
             pass
         time.sleep(0.05)
-    print("[online] spawn request acknowledged; returning cleanly", flush=True)
+    print("[online] spawn request sent and bots launching", flush=True)
 
 
 _orig_start_server = start_match.start_server_ourselves
 
 
-def _start_server_fast(server_path):
-    """Reuse an already pre-warmed RLBotServer whenever possible; if a fresh server
-    had to be launched, wait only until its TCP port accepts connections plus a short
-    bridge handshake margin (instead of a blind 5-second sleep)."""
+def _start_server_clean(server_path):
+    """Wait until RLBotServer's TCP port is listening and give BridgeHandler enough
+    time to attach to Rocket League and read map info before sending ContinueAndSpawn."""
     from rlbot.utils.gateway import find_server_process
     from rlbot.utils.os_detector import RLBOT_SERVER_NAME
 
@@ -61,64 +60,17 @@ def _start_server_fast(server_path):
     was_up = existing is not None and start_match.server_listening(existing_port)
     port = _orig_start_server(server_path)
     if not was_up:
-        # Poll actively until TCP port is accepting connections
-        deadline = time.monotonic() + 4.0
+        deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not start_match.server_listening(port):
             time.sleep(0.1)
-        # Brief margin for BridgeHandler to attach to Rocket League's port 23233
-        time.sleep(NEW_SERVER_BRIDGE_POLL_S)
-        print(f"[online] fresh RLBotServer ready on port {port}", flush=True)
-    else:
-        print(f"[online] reused warm RLBotServer on port {port}", flush=True)
+        print(f"[online] fresh RLBotServer on port {port}: waiting {BRIDGE_ATTACH_S}s for match bridge", flush=True)
+        time.sleep(BRIDGE_ATTACH_S)
     return port
 
 
-def _prewarm(server_exe: str) -> int:
-    server_path = Path(server_exe)
-    if not server_path.exists():
-        print(f"[online] prewarm skipped: missing {server_path}", flush=True)
-        return 1
-    port = _orig_start_server(server_path)
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and not start_match.server_listening(port):
-        time.sleep(0.1)
-    print(f"[online] prewarm complete on port {port}", flush=True)
-    return 0
-
-
-def _stop_bots() -> int:
-    """Ask the running RLBotServer to stop active bot processes cleanly without
-    force-killing the server (keeps server warm for Game N+1 with zero orphan bots)."""
-    from rlbot.managers import MatchManager
-    from rlbot.utils.gateway import find_server_process
-    from rlbot.utils.os_detector import RLBOT_SERVER_NAME
-
-    existing, existing_port = find_server_process(RLBOT_SERVER_NAME)
-    if existing is None or not start_match.server_listening(existing_port):
-        return 0
-    mm = MatchManager()
-    try:
-        mm.connect(wants_match_communications=False, wants_ball_predictions=False, close_between_matches=False, rlbot_server_port=existing_port)
-        mm.stop_match(shutdown_server=False)
-        time.sleep(0.25)
-        print("[online] bots stopped cleanly via RLBotServer", flush=True)
-    except Exception as exc:
-        print(f"[online] clean bot stop fallback: {exc}", flush=True)
-    finally:
-        try:
-            mm.disconnect()
-        except Exception:
-            pass
-    return 0
-
-
 start_match.flat = _Flat()
-start_match.wait_for_match = _settle_fast
-start_match.start_server_ourselves = _start_server_fast
+start_match.wait_for_match = _settle_and_drain
+start_match.start_server_ourselves = _start_server_clean
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "--prewarm":
-        sys.exit(_prewarm(sys.argv[2]))
-    if len(sys.argv) >= 2 and sys.argv[1] == "--stop":
-        sys.exit(_stop_bots())
     start_match.main()
