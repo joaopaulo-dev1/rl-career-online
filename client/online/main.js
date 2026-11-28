@@ -159,7 +159,7 @@ async function signIn() {
   const origin = serverUrl();
   const post = async (kind, body) => {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 8000);
+    const timer = setTimeout(() => ac.abort(), 35000);
     let res;
     try {
       res = await fetch(`${origin}/api/${kind}`, {

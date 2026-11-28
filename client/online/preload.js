@@ -657,7 +657,7 @@ function start() {
     return `<div class="card fifa rlo-oh-room"><div class="card-h">Sala<span class="card-meta">${r.at ? 'De um amigo' : r.up ? 'Aberta' : ''}</span></div><div class="card-b">
       <div class="rlo-oh-roomtop">${top}</div>
       <div class="rlo-oh-k">Entrar na sala de um amigo</div>
-      <div class="rlo-oh-join"><input data-key="oh-room-ip" id="rlo-oh-room-ip" placeholder="IP do amigo, ex: 26.12.34.56" maxlength="40" />
+      <div class="rlo-oh-join"><input data-key="oh-room-ip" id="rlo-oh-room-ip" placeholder="URL do servidor ou IP, ex: https://..." maxlength="120" />
         <button class="btn primary rlo-sm" data-act="join-room" data-src="rlo-oh-room-ip"${st.busy ? ' disabled' : ''}>Entrar</button></div>
       ${recent.length ? `<div class="rlo-oh-chips">${recent.map((x) => { const v = x.replace(/^https?:\/\//, ''); return `<button type="button" class="rlo-oh-chip" data-act="join-room" data-ip="${esc(v)}">${esc(v)}</button>`; }).join('')}</div>` : ''}
     </div></div>`;
