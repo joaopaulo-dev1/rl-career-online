@@ -19,40 +19,55 @@ function start() {
     if (!r.ok) throw Object.assign(new Error(r.msg), { code: r.code });
     return r.data;
   };
-  const call = (t, args) => api('call', { t, args });
+  const call = (t, args, reqKey) => api('call', { t, args, ...(reqKey ? { reqKey } : {}) });
   // A room whose host has an older patch has no Carreira Online: say so instead of failing on create.
   const getCareer = () => call('career.get').then((c) => { st.careerOld = false; return c; },
     (e) => { st.careerOld = e?.code === 'unknown'; return null; });
+  const getRooms = () => call('room.list').catch(() => []);
+  const getCurrentRoom = () => call('room.current').catch(() => null);
 
   const st = {
-    loggedIn: false, nick: '', user: null, connected: false, error: null, live: null, run: null,
+    loggedIn: false, nick: '', user: null, profile: null, connected: false, reconnecting: false, error: null,
+    serverMode: 'room', live: null, run: null,
+    net: { pingMs: null, jitterMs: 0, lossPct: 0, relayRttMs: null, inGamePingMs: null, transport: 'none', serverMode: 'room' },
     room: { at: null, up: false, error: null, port: 0, addrs: [], recent: [] },
+    activeRoom: null, roomList: [], matchmaking: { queued: false, size: 0 },
+    rmForm: { name: '', password: '', mode: 'live', bestOf: '3', maxPlayers: '6', code: '' },
+    mmForm: { mode: 'live', bestOf: '3' },
     friends: [], club: null, scrims: [], saves: null,
     crew: { invites: [], memberOf: null, sent: [], mates: [] }, benchTab: 'bench',
     tab: false, panel: false, view: 'home',
-    // The Início screen's Jogar card: what is being set up (a friend, bots or the
-    // Carreira Online), the friend picked, and how the scrim is played.
     oh: { mode: 'friend', friend: null, live: true, bo: 3 },
-    // Which of the two tabs is open: 'online' or 'career' (Carreira Online).
     tabKind: 'online',
-    career: undefined, // the room's league (null: none; undefined: not read yet)
-    // The Carreira Online forms, kept across redraws.
-    // save: the career save whose team the user takes into the league (file; '' = the newest).
+    career: undefined,
     cf: { name: 'Liga dos Amigos', format: 'shortened', region: '', count: '7', pmode: 'save', pname: '', pnation: '', save: '' },
-    // Its tabs (standings view, games list) and the crests read from the room, by league and club.
     ccView: 'table', ccGames: 'now', ccLogos: {}, ccMyLogo: undefined,
-    // Editar elenco: closed (false) or its view ('pitch', 'list', 'train'); the training
-    // session being filled; the standings enlarged; the career teams of the save picked.
     ccRoster: false, ccTrainPick: null, ccBig: false, ccTeams: null,
-    // A new offline career being made on the save screen ({ mode, started, at }): once the
-    // Hub opens it, the Carreira Online tab opens to make the online one.
     newCareer: null,
     draft: null, inviteFor: null, viewClub: null, busy: false,
-    botTeams: null, // the career's teams and players to play against bots (null: not read yet)
-    // What the user picked there, kept across redraws: a career team or a custom one.
-    // ratings: the overall the host set per bot (by name), for the online match only.
+    botTeams: null,
     bots: { kind: 'team', teamId: '', players: ['', '', ''], name: 'Time dos Sonhos', c1: '#ff7a00', c2: '#ffffff', bo: '3', ratings: {} },
   };
+
+  function resetRoomState() {
+    st.friends = [];
+    st.club = null;
+    st.profile = null;
+    st.scrims = [];
+    st.crew = { invites: [], memberOf: null, sent: [], mates: [] };
+    st.career = undefined;
+    st.activeRoom = null;
+    st.roomList = [];
+    st.matchmaking = { queued: false, size: 0 };
+    st.draft = null;
+    st.inviteFor = null;
+    st.viewClub = null;
+    st.ccRoster = false;
+    st.ccBig = false;
+    st.ccLogos = {};
+    st.ccMyLogo = undefined;
+    st.botTeams = null;
+  }
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const handle = (u) => (u ? `${u.nick}#${u.tag}` : '');
@@ -96,12 +111,31 @@ function start() {
     toastTimer = setTimeout(() => toastEl.classList.remove('show'), 3500);
   }
 
-  async function run(fn) {
-    if (st.busy) return;
-    st.busy = true;
+  // Per-action in-flight locks (prevents duplicate clicks without freezing unrelated UI buttons).
+  const inflight = new Set();
+  const isBusy = (key) => (key ? inflight.has(key) : inflight.size > 0);
+  async function run(fn, key = 'default') {
+    if (inflight.has(key)) return;
+    inflight.add(key);
+    st.busy = inflight.size > 0;
     render();
-    try { await fn(); } catch (e) { toast(e.message); } finally { st.busy = false; render(); }
+    try { await fn(); } catch (e) { toast(e.message || String(e)); } finally {
+      inflight.delete(key);
+      st.busy = inflight.size > 0;
+      render();
+    }
   }
+
+  // Close open modals/panel cleanly on Escape key.
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (st.viewClub || st.ccBig || st.panel) {
+      st.viewClub = null;
+      st.ccBig = false;
+      st.panel = false;
+      render();
+    }
+  });
 
   // ---------- hub nav integration ----------
   // The hub re-renders #app freely, so the tab and page are re-attached after each render.
@@ -137,7 +171,9 @@ function start() {
     }
   }
   let navQueued = false;
-  new MutationObserver(() => {
+  new MutationObserver((records) => {
+    // Ignore mutations inside our own #rlo-page so UI re-renders never trigger a feedback loop!
+    if (records.every((r) => page.contains(r.target))) return;
     if (navQueued) return;
     navQueued = true;
     queueMicrotask(() => { navQueued = false; syncNav(); });
@@ -246,12 +282,17 @@ function start() {
   // ---------- data ----------
   async function refreshAll() {
     if (!st.connected) return;
-    const [me, scrims, friends, career] = await Promise.all([call('me'), call('scrim.list'), call('friends.list'), getCareer()]);
+    const [me, scrims, friends, career, roomList, curRoom] = await Promise.all([
+      call('me'), call('scrim.list'), call('friends.list'), getCareer(), getRooms(), getCurrentRoom(),
+    ]);
     st.career = career;
     st.club = me.club;
+    st.profile = me.profile || st.profile;
     if (me.crew) st.crew = me.crew;
     st.scrims = scrims;
     st.friends = friends;
+    st.roomList = Array.isArray(roomList) ? roomList : [];
+    st.activeRoom = curRoom || me.room || null;
     render();
   }
 
@@ -268,8 +309,25 @@ function start() {
       const was = st.connected;
       Object.assign(st, data);
       if (data.connected && !was) refreshAll().catch((e) => toast(e.message));
+    } else if (type === 'net') {
+      st.net = data || st.net;
     } else if (type === 'refresh') {
       refreshAll().catch((e) => toast(e.message));
+    } else if (type === 'room') {
+      st.activeRoom = data;
+    } else if (type === 'rooms') {
+      st.roomList = Array.isArray(data) ? data : [];
+    } else if (type === 'matchmaking') {
+      st.matchmaking = { queued: false, size: 0 };
+      if (data?.room) {
+        st.activeRoom = data.room;
+        st.view = 'rooms';
+        toast(`Partida encontrada! Sala ${data.room.name} pronta.`);
+      }
+    } else if (type === 'matchState') {
+      const s = st.scrims.find((x) => x.id === data.scrimId);
+      if (s) s.matchState = data;
+      if (st.activeRoom && st.activeRoom.activeScrimId === data.scrimId) st.activeRoom.match = data;
     } else if (type === 'friends') {
       const before = new Set(st.friends.filter((f) => f.status === 'incoming').map((f) => f.userId));
       st.friends = data;
@@ -285,14 +343,13 @@ function start() {
     } else if (type === 'scrim') {
       const old = st.scrims.find((x) => x.id === data.id);
       upsertScrim(data);
-      // A Carreira Online game is followed in its own tab, never among the scrims.
       const what = data.career ? 'um jogo da Carreira Online' : 'uma scrim';
       if (!old && data.status === 'invited' && data.role === 'guest') toast(`${data.host.handle} te chamou para ${what}!`);
       if (!old && data.role === 'mate') toast(`Você está escalado no elenco de ${(data.side === 'host' ? data.host : data.guest).handle} para ${what}!`);
       if (data.status === 'done' && old?.status !== 'done') toast(`${data.career ? 'Jogo da Carreira Online' : 'Scrim'} finalizado: ${scoreLine(data)}`);
       if (data.status === 'disputed' && old?.status !== 'disputed') toast('Placares diferentes. Confiram e enviem de novo.');
       if (data.mode === 'live' && data.status === 'live' && old?.status === 'invited') {
-        toast(`${data.career ? 'Jogo da Carreira Online aceito' : 'Scrim ao vivo aceita'}! Abrindo o Rocket League…`);
+        toast(`${data.career ? 'Jogo da Carreira Online aceito' : 'Scrim ao vivo aceita'}! Preparando Rocket League…`);
         if (data.career) st.tabKind = 'career'; else st.view = 'scrims';
       }
     } else if (type === 'scrimStage') {
@@ -325,15 +382,21 @@ function start() {
   const scrimBadge = () => onlineScrims().filter((s) => s.status === 'invited' && s.role === 'guest').length;
   const friendBadge = () => st.friends.filter((f) => f.status === 'incoming').length;
 
-  // Re-render a container without losing what is being typed in it.
+  // Re-render a container without losing focus, typed text, or scroll position.
+  const lastHtml = new WeakMap();
   function paint(root, html) {
+    if (lastHtml.get(root) === html) return;
+    lastHtml.set(root, html);
+    const scrollTop = root.scrollTop;
     const active = document.activeElement;
     const focusKey = active && root.contains(active) ? active.dataset.key : null;
     const sel = focusKey && typeof active.selectionStart === 'number' ? active.selectionStart : null;
     const kept = new Map();
-    // Bot overalls are drawn from the state (per bot, not per field position): not kept.
-    for (const e of root.querySelectorAll('[data-key]')) if (!/^(search|c-|bots-r|ccr-)/.test(e.dataset.key)) kept.set(e.dataset.key, e.value);
+    for (const e of root.querySelectorAll('[data-key]')) {
+      if (!/^(search|c-|bots-r|ccr-|rm-|mm-)/.test(e.dataset.key)) kept.set(e.dataset.key, e.value);
+    }
     root.innerHTML = html;
+    root.scrollTop = scrollTop;
     for (const [k, v] of kept) { const e = root.querySelector(`[data-key="${k}"]`); if (e && !e.disabled) e.value = v; }
     if (focusKey) {
       const e = root.querySelector(`[data-key="${focusKey}"]`);
@@ -341,48 +404,71 @@ function start() {
     }
   }
 
-  function render() {
+  // Coalesced RAF rendering: prevents DOM thrashing when multiple pushes arrive in one tick.
+  let rafPending = false;
+  function renderNow() {
+    rafPending = false;
     const fb = friendBadge();
     paint(dock, `<button class="rlo-friends-btn ${st.panel ? 'on' : ''}" data-act="toggle-panel" title="Amigos">${ICON_FRIENDS}${fb ? `<span class="nav-badge">${fb}</span>` : ''}</button>`);
     panel.hidden = !st.panel;
     if (st.panel) paint(panel, panelHtml());
-    const big = st.ccBig && st.career && st.tab && st.tabKind === 'career';
+    const big = st.ccBig && st.career && st.tab && st.tabKind === 'career' && !st.viewClub;
     modal.hidden = !st.viewClub && !big;
     if (st.viewClub) paint(modal, `<div class="card rlo-modal-card">${clubCard(st.viewClub.club, st.viewClub.handle)}</div>`);
     else if (big) paint(modal, careerBigHtml(st.career));
     if (st.tab) paint(page, st.tabKind === 'career' ? careerPageHtml() : pageHtml());
     syncNav();
   }
+  function render() {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(renderNow);
+  }
+
+  function pingBadgeHtml() {
+    const n = st.net || {};
+    const ms = n.inGamePingMs ?? n.relayRttMs ?? n.pingMs;
+    if (ms == null) return '<span class="rlo-net-pill">Conectando…</span>';
+    const cls = ms <= 45 ? 'good' : ms <= 95 ? 'mid' : 'bad';
+    const mode = n.transport === 'direct' ? ' · Direto' : n.transport === 'relay' ? ' · Relay' : n.serverMode === 'dedicated' ? ' · Dedicado' : '';
+    const extra = n.jitterMs ? ` · ±${n.jitterMs}ms` : '';
+    return `<span class="rlo-net-pill ${cls}" title="Ping: ${ms}ms · Jitter: ${n.jitterMs || 0}ms · Perda: ${n.lossPct || 0}%">${ms}ms${extra}${mode}</span>`;
+  }
 
   // ----- page frame (same structure as the hub's own screens) -----
   function pageHtml() {
     if (!st.loggedIn) return `<div class="doc-page">${authCard()}</div>`;
-    if (!st.connected) return `<div class="doc-page"><div class="card doc-card"><div class="card-h">Modo online</div><div class="card-b">
-      <p class="doc-intro">${st.error ? esc(st.error) : st.room.at ? 'Entrando na sala do amigo…' : 'Abrindo a sua sala…'}</p>${roomSection()}</div></div></div>`;
+    if (!st.connected) return `<div class="doc-page"><div class="card doc-card"><div class="card-h">Modo online<span class="card-meta">${st.reconnecting ? 'Reconectando…' : 'Desconectado'}</span></div><div class="card-b">
+      <p class="doc-intro ${st.error ? 'rlo-warn' : ''}">${st.error ? esc(st.error) : st.room.at ? 'Conectando ao servidor/sala…' : 'Abrindo a sua sala…'}</p>
+      <div class="doc-actions"><button class="btn primary" data-act="reconnect">Tentar reconectar agora</button>${st.room.at ? '<button class="btn ghost" data-act="leave-room">Voltar para minha sala local</button>' : ''}</div>
+      ${roomSection()}</div></div></div>`;
     const done = onlineScrims().filter((s) => s.status === 'done');
     const wins = done.filter(won).length;
     const online = st.friends.filter((f) => f.status === 'friend' && f.online).length;
+    const myTag = st.profile?.title?.display ? ` <span class="rlo-tag">[${esc(st.profile.title.display)}]</span>` : '';
     const tab = (v, label, n) => `<button class="ptab ${st.view === v ? 'active' : ''}" data-act="view" data-view="${v}">${label}${n ? ` <span class="nav-badge">${n}</span>` : ''}</button>`;
-    const tabs = `${tab('home', 'Início', scrimBadge())}${tab('club', 'Meu clube')}${tab('scrims', 'Scrims')}${tab('account', 'Sala')}`;
-    if (st.view === 'home' || !['club', 'scrims', 'account'].includes(st.view)) {
-      return `<div class="rlo-oh"><div class="rlo-oh-top"><div class="panel-titles"><div class="panel-title">Modo Online</div>
-          <div class="panel-sub"><span class="stat-bit"><b>${esc(handle(st.user))}</b> Seu nick</span><i class="stat-dot"></i>
+    const roomBadge = st.activeRoom ? 1 : (st.roomList?.length || 0);
+    const tabs = `${tab('home', 'Início', scrimBadge())}${tab('rooms', 'Salas & Fila', roomBadge)}${tab('club', 'Meu clube')}${tab('scrims', 'Scrims')}${tab('account', 'Servidor')}`;
+    if (st.view === 'home' || !['rooms', 'club', 'scrims', 'account'].includes(st.view)) {
+      return `<div class="rlo-oh"><div class="rlo-oh-top"><div class="panel-titles"><div class="panel-title">Modo Online ${pingBadgeHtml()}</div>
+          <div class="panel-sub"><span class="stat-bit"><b>${esc(handle(st.user))}</b>${myTag}</span><i class="stat-dot"></i>
             <span class="stat-bit"><b>${wins}V ${done.length - wins}D</b> Scrims</span><i class="stat-dot"></i>
-            <span class="stat-bit"><b>${online}</b> Amigos online</span></div></div>
+            <span class="stat-bit"><b>${online}</b> Online</span></div></div>
           <div class="ptabs">${tabs}</div></div>${homeHtml()}</div>`;
     }
     let body;
-    if (st.view === 'scrims') body = scrimsHtml();
+    if (st.view === 'rooms') body = roomsHtml();
+    else if (st.view === 'scrims') body = scrimsHtml();
     else if (st.view === 'account') body = accountBody();
     else body = clubHtml();
     return `<div class="fifa-screen">
       <div class="fifa-main"><div class="panel">
         <div class="panel-head"><div class="panel-titles">
-          <div class="panel-title">Modo Online</div>
-          <div class="panel-sub"><span class="stat-bit"><b>${esc(handle(st.user))}</b> Seu nick</span><i class="stat-dot"></i>
+          <div class="panel-title">Modo Online ${pingBadgeHtml()}</div>
+          <div class="panel-sub"><span class="stat-bit"><b>${esc(handle(st.user))}</b>${myTag}</span><i class="stat-dot"></i>
             <span class="stat-bit"><b>${st.club ? esc(st.club.name) : '—'}</b> Clube</span><i class="stat-dot"></i>
             <span class="stat-bit"><b>${wins}V ${done.length - wins}D</b> Scrims</span><i class="stat-dot"></i>
-            <span class="stat-bit"><b>${online}</b> Amigos online</span></div>
+            <span class="stat-bit"><b>${online}</b> Online</span></div>
         </div></div>
         <div class="panel-body">
           <div class="ptabs">${tabs}</div>
@@ -390,6 +476,83 @@ function start() {
         </div>
       </div></div>
       <div class="fifa-tiles">${sideCards()}</div>
+    </div>`;
+  }
+
+  // ----- Centralized Rooms & Matchmaking Lobby -----
+  function roomsHtml() {
+    const r = st.activeRoom;
+    const mm = st.matchmaking || { queued: false, size: 0 };
+    const mf = st.mmForm;
+    const rf = st.rmForm;
+    const mmCard = `<section class="doc-section"><h2 class="doc-section-title">Matchmaking Rápido</h2>
+      <p class="doc-intro">Entre na fila para encontrar um adversário automaticamente no servidor conectado.</p>
+      <div class="rlo-idrow">
+        <label class="field"><span>Modo</span><select data-key="mm-mode"><option value="live"${mf.mode === 'live' ? ' selected' : ''}>Ao vivo (Rocket League)</option><option value="sim"${mf.mode === 'sim' ? ' selected' : ''}>Simulada</option></select></label>
+        <label class="field"><span>Série</span><select data-key="mm-bo">${[1, 3, 5, 7].map((n) => `<option value="${n}"${String(mf.bestOf) === String(n) ? ' selected' : ''}>${n === 1 ? 'Jogo único' : `MD${n}`}</option>`).join('')}</select></label>
+        ${mm.queued
+          ? `<button class="btn ghost" data-act="mm-leave">Sair da fila (${mm.size} na fila)</button>`
+          : `<button class="btn primary" data-act="mm-join"${!st.club || isBusy('mm') ? ' disabled' : ''}>Procurar partida</button>`}
+      </div>${!st.club ? '<p class="doc-intro rlo-warn">Monte seu clube antes de entrar na fila.</p>' : ''}</section>`;
+
+    if (r) {
+      const isOwner = r.ownerId === st.user?.id;
+      const me = (r.members || []).find((m) => m.userId === st.user?.id);
+      const stateLabel = {
+        LOBBY: 'No Lobby', PREPARING: 'Preparando jogadores e bots…', COUNTDOWN: 'Contagem regressiva',
+        IN_GAME: 'Em jogo', MATCH_END: 'Fim do jogo', NEXT_MATCH: 'Próximo jogo', FINISHED: 'Finalizada',
+      }[r.status] || r.status;
+      const memberRow = (m) => `<div class="offer-row">
+        <span class="rlo-status ${m.online ? 'on' : ''}"></span>
+        <div class="offer-text">
+          <div class="offer-name">${esc(m.handle)}${m.isHost ? ' <span class="scout-tag">Host</span>' : ''}${m.rlName && m.rlName !== m.nick ? ` <small>(${esc(m.rlName)})</small>` : ''}</div>
+          <div class="offer-sub">${m.title?.display ? `<span class="rlo-tag">${esc(m.title.display)}</span> · ` : ''}${m.club ? `${esc(m.club.name)} · ` : ''}${m.team === 'blue' ? 'Azul' : 'Laranja'}${m.pingMs != null ? ` · ${m.pingMs}ms` : ''}</div>
+        </div>
+        <div class="offer-act"><span class="scout-tag">${m.ready ? 'Pronto' : 'Aguardando'}</span></div>
+      </div>`;
+      return `<div class="rlo-pane">
+        <section class="doc-section">
+          <h2 class="doc-section-title">Lobby: ${esc(r.name)} <span class="scout-tag">Código ${esc(r.code)}</span> <span class="scout-tag">${esc(stateLabel)}</span></h2>
+          <p class="doc-intro">Modo: <b>${r.mode === 'sim' ? 'Simulada' : 'Ao vivo'}</b> · Série: <b>MD${r.bestOf}</b> · Jogadores: <b>${r.memberCount}/${r.maxPlayers}</b>
+            <button class="btn ghost rlo-sm" data-act="copy-code" data-code="${esc(r.code)}">Copiar código</button></p>
+          <div class="doc-actions">
+            <button class="btn ${me?.team === 'blue' ? 'primary' : 'ghost'} rlo-sm" data-act="room-team" data-v="blue">Time Azul</button>
+            <button class="btn ${me?.team === 'orange' ? 'primary' : 'ghost'} rlo-sm" data-act="room-team" data-v="orange">Time Laranja</button>
+            <button class="btn ${me?.ready ? 'primary' : ''}" data-act="room-ready">${me?.ready ? '✓ Pronto' : 'Marcar Pronto'}</button>
+            ${isOwner ? `<button class="btn primary" data-act="room-start"${r.memberCount < 2 || r.activeScrimId || isBusy('room-start') ? ' disabled' : ''}>Iniciar Partida</button>` : ''}
+            <button class="btn ghost" data-act="room-leave">Sair da sala</button>
+            ${isOwner ? '<button class="btn ghost" data-act="room-close">Fechar sala</button>' : ''}
+          </div>
+          <div class="bench-head">Jogadores na sala (${r.members.length})</div>
+          ${r.members.map(memberRow).join('')}
+        </section>
+      </div>`;
+    }
+
+    const list = st.roomList || [];
+    return `<div class="rlo-pane">
+      ${mmCard}
+      <section class="doc-section"><h2 class="doc-section-title">Criar Sala</h2>
+        <div class="rlo-idrow">
+          <label class="field"><span>Nome da sala</span><input data-key="rm-name" id="rlo-rm-name" value="${esc(rf.name)}" placeholder="Ex: Scrim RLCS" maxlength="32" /></label>
+          <label class="field rlo-num"><span>Senha (opcional)</span><input data-key="rm-password" id="rlo-rm-pass" value="${esc(rf.password)}" maxlength="32" /></label>
+          <label class="field rlo-num"><span>Série</span><select data-key="rm-bestOf">${[1, 3, 5, 7].map((n) => `<option value="${n}"${String(rf.bestOf) === String(n) ? ' selected' : ''}>MD${n}</option>`).join('')}</select></label>
+          <button class="btn primary" data-act="room-create"${isBusy('room-create') ? ' disabled' : ''}>Criar Sala</button>
+        </div>
+      </section>
+      <section class="doc-section"><h2 class="doc-section-title">Entrar por Código</h2>
+        <div class="rlo-addrow">
+          <label class="field"><span>Código da sala</span><input data-key="rm-code" id="rlo-rm-code" value="${esc(rf.code)}" placeholder="Ex: A1B2C3" maxlength="10" /></label>
+          <button class="btn primary" data-act="room-join-code"${isBusy('room-join') ? ' disabled' : ''}>Entrar</button>
+        </div>
+      </section>
+      <section class="doc-section"><h2 class="doc-section-title">Salas Abertas (${list.length}) <button class="btn ghost rlo-sm" data-act="room-refresh">Atualizar</button></h2>
+        ${list.length ? list.map((x) => `<div class="offer-row">
+          <div class="offer-text"><div class="offer-name">${esc(x.name)} <small>[${esc(x.code)}]</small>${x.hasPassword ? ' 🔒' : ''}</div>
+            <div class="offer-sub">Host: ${esc(x.ownerHandle)} · MD${x.bestOf} · ${x.memberCount}/${x.maxPlayers} · ${esc(x.status)}</div></div>
+          <div class="offer-act"><button class="btn primary rlo-sm" data-act="room-join-id" data-id="${x.id}"${x.memberCount >= x.maxPlayers ? ' disabled' : ''}>Entrar</button></div>
+        </div>`).join('') : '<p class="doc-intro">Nenhuma sala aberta no servidor agora. Crie uma acima!</p>'}
+      </section>
     </div>`;
   }
 
@@ -506,10 +669,10 @@ function start() {
     return `<div class="card fifa rlo-oh-friends"><div class="card-h">Amigos<span class="card-meta">${fr.filter((f) => f.online).length} online</span></div><div class="card-b">
       ${asks ? `<button class="btn primary rlo-sm rlo-oh-asks" data-act="toggle-panel">${asks} pedido${asks > 1 ? 's' : ''} de amizade</button>` : ''}
       ${fr.length ? fr.slice(0, 10).map((f) => `<div class="rlo-oh-fr"><span class="rlo-status ${f.online ? 'on' : ''}"></span>
-        <div class="rlo-oh-fname">${esc(f.handle)}<small>${f.online ? 'online' : 'offline'}</small></div>
+        <div class="rlo-oh-fname">${esc(f.handle)}${f.title?.display ? ` <span class="rlo-tag">${esc(f.title.display)}</span>` : ''}<small>${f.online ? `online${f.pingMs != null ? ` · ${f.pingMs}ms` : ''}` : 'offline'}</small></div>
         <button class="btn ghost rlo-sm" data-act="friend-club" data-id="${f.userId}" data-handle="${esc(f.handle)}">Clube</button>
         <button class="btn primary rlo-sm" data-act="oh-invite" data-id="${f.userId}">Scrim</button></div>`).join('')
-        : '<div class="rlo-oh-empty">Quem entra na sala vira seu amigo. Passe o seu IP, ou entre na sala de um amigo.</div>'}
+        : '<div class="rlo-oh-empty">Quem entra na sala vira seu amigo. Passe o seu IP, ou conecte-se a um servidor/sala.</div>'}
       <div class="rlo-oh-go"><button class="btn ghost rlo-sm" data-act="toggle-panel">Todos os amigos</button></div></div></div>`;
   }
 
@@ -529,7 +692,7 @@ function start() {
         <div class="card-h">Amigos<span class="card-meta">${fr.filter((f) => f.online).length} online</span></div>
         <div class="card-b">${fr.length ? fr.slice(0, 8).map((f) => `
           <div class="offer-row"><span class="rlo-status ${f.online ? 'on' : ''}"></span>
-            <div class="offer-text"><div class="offer-name">${esc(f.handle)}</div><div class="offer-sub">${f.online ? 'online' : 'offline'}</div></div>
+            <div class="offer-text"><div class="offer-name">${esc(f.handle)}${f.title?.display ? ` <span class="rlo-tag">${esc(f.title.display)}</span>` : ''}</div><div class="offer-sub">${f.online ? `online${f.pingMs != null ? ` · ${f.pingMs}ms` : ''}` : 'offline'}</div></div>
             <div class="offer-act"><button class="btn primary rlo-sm" data-act="invite-open" data-id="${f.userId}">Scrim</button></div></div>
           ${st.inviteFor === f.userId ? inviteHtml(f) : ''}`).join('')
           : '<p class="doc-intro">Nenhum amigo ainda.</p>'}
@@ -570,22 +733,34 @@ function start() {
           ${addr ? `<button class="btn ghost rlo-sm" data-act="copy-ip" data-ip="${esc(addr)}">Copiar</button>` : ''}</p>
         ${r.addrs.length > 1 ? `<p class="doc-intro">Outros IPs deste PC: ${r.addrs.slice(1).map(esc).join(', ')}</p>` : ''}`;
     const recent = r.recent.filter((x) => x !== r.at);
-    return `<section class="doc-section"><h2 class="doc-section-title">Sala online</h2>
-      ${r.at ? `<p class="doc-intro">Você está na sala de um amigo: <b>${esc(r.at.replace(/^https?:\/\//, ''))}</b>.</p>
-        <div class="doc-actions"><button class="btn" data-act="leave-room">Voltar para a minha sala</button></div>` : own}
-      <div class="rlo-addrow"><label class="field"><span>Entrar na sala de um amigo</span><input data-key="room-ip" id="rlo-room-ip" placeholder="IP do amigo no Radmin, ex: 26.12.34.56" maxlength="40" /></label>
-        <button class="btn primary" data-act="join-room" ${st.busy ? 'disabled' : ''}>Entrar</button></div>
+    return `<section class="doc-section"><h2 class="doc-section-title">Servidor Dedicado / Sala Online</h2>
+      ${r.at ? `<p class="doc-intro">Conectado em: <b>${esc(r.at.replace(/^https?:\/\//, ''))}</b> (${st.serverMode === 'dedicated' ? 'Servidor Dedicado' : 'Sala'}).</p>
+        <div class="doc-actions"><button class="btn" data-act="leave-room">Voltar para minha sala local</button><button class="btn ghost" data-act="reconnect">Reconectar</button></div>` : `${own}${r.defaultDedicated ? `<div class="doc-actions"><button class="btn primary rlo-sm" data-act="join-room" data-ip="${esc(r.defaultDedicated)}">Conectar ao Servidor Dedicado padrão</button></div>` : ''}`}
+      <div class="rlo-addrow"><label class="field"><span>Conectar a servidor dedicado (URL/domínio) ou sala (IP)</span><input data-key="room-ip" id="rlo-room-ip" placeholder="Ex: https://meu-servidor.com ou 26.12.34.56" maxlength="120" /></label>
+        <button class="btn primary" data-act="join-room" ${isBusy('room-connect') ? 'disabled' : ''}>Conectar</button></div>
       ${recent.length ? `<div class="doc-actions">${recent.map((x) => `<button class="btn ghost rlo-sm" data-act="join-room" data-ip="${esc(x.replace(/^https?:\/\//, ''))}">${esc(x.replace(/^https?:\/\//, ''))}</button>`).join('')}</div>` : ''}
-      <p class="doc-intro">Na sala, todo mundo que entrou é seu amigo. Seu clube vai junto para qualquer sala. Na primeira vez, o Windows pode perguntar se o RL Career Hub pode usar a rede: permita, senão os amigos não chegam na sua sala.</p>
+      <p class="doc-intro">Aceita tanto um <b>Servidor Dedicado</b> (<code>https://...</code> ou <code>ip:8787</code>) quanto a <b>sala de um amigo</b> via Radmin VPN ou LAN.</p>
     </section>`;
   }
 
   function accountBody() {
+    const n = st.net || {};
     return `<div class="rlo-pane">
-      <section class="doc-section"><h2 class="doc-section-title">${esc(handle(st.user)) || esc(st.nick)}</h2>
-        <p class="doc-intro">Seu nick nesta sala. Para trocar de nick:</p>
+      <section class="doc-section"><h2 class="doc-section-title">${esc(handle(st.user)) || esc(st.nick)}${st.profile?.title?.display ? ` <span class="rlo-tag">[${esc(st.profile.title.display)}]</span>` : ''}</h2>
+        <p class="doc-intro">Identidade sincronizada pelo servidor${st.profile?.rlName ? ` · Nome no Rocket League: <b>${esc(st.profile.rlName)}</b>` : ''}. Para trocar de nick:</p>
         <div class="rlo-addrow"><label class="field"><span>Nick</span><input data-key="nick" id="rlo-nick" value="${esc(st.nick)}" maxlength="16" /></label>
-          <button class="btn" data-act="set-nick" ${st.busy ? 'disabled' : ''}>Trocar</button></div></section>
+          <button class="btn" data-act="set-nick" ${isBusy('set-nick') ? 'disabled' : ''}>Trocar</button></div></section>
+      <section class="doc-section"><h2 class="doc-section-title">Diagnóstico de Rede (Tempo Real)</h2>
+        <div class="rlo-diag">
+          <div><span>Servidor</span><b>${st.serverMode === 'dedicated' ? 'Dedicado' : 'Sala Local'}</b></div>
+          <div><span>Ping Servidor</span><b>${n.pingMs != null ? `${n.pingMs} ms` : '—'}</b></div>
+          <div><span>Jitter</span><b>${n.jitterMs != null ? `${n.jitterMs} ms` : '—'}</b></div>
+          <div><span>Perda</span><b>${n.lossPct != null ? `${n.lossPct}%` : '0%'}</b></div>
+          <div><span>Relay RTT</span><b>${n.relayRttMs != null ? `${n.relayRttMs} ms` : '—'}</b></div>
+          <div><span>Ping In-Game</span><b>${n.inGamePingMs != null ? `${n.inGamePingMs} ms` : '—'}</b></div>
+          <div><span>Transporte</span><b>${n.transport === 'direct' ? 'Direto UDP' : n.transport === 'relay' ? 'Relay Low-Latency' : 'Em espera'}</b></div>
+        </div>
+      </section>
       ${roomSection()}</div>`;
   }
 
@@ -879,16 +1054,20 @@ function start() {
     return `<b>${side(s.hostClub, s.host)}</b> vs <b>${side(s.guestClub, s.guest)}</b>`;
   }
 
-  // Each side's starting three, with their career titles ("tags").
+  // Each side's starting three, with synchronized human nicknames & offline career titles ("tags").
   function lineups(s) {
-    const three = (club) => {
+    const three = (club, owner) => {
       if (!club) return '';
       const byId = new Map(club.players.map((p) => [p.id, p]));
       const ids = [...new Set([club.me, ...club.lineup])].slice(0, 3);
-      // Against bots, each bot's overall for this match (set by the host) is shown to all.
-      return ids.map((id) => byId.get(id)).filter(Boolean).map((p) => `<span class="rlo-lp">${esc(p.name)}${club.bots ? ` <small>${Number(p.rating) || ''}</small>` : ''}${p.human ? ` <small>(${esc(p.human.handle)})</small>` : ''}${p.title?.display ? ` <span class="rlo-tag">${esc(p.title.display)}</span>` : ''}</span>`).join('');
+      return ids.map((id) => byId.get(id)).filter(Boolean).map((p) => {
+        const isOwner = !club.bots && p.id === club.me && owner;
+        const humanLabel = p.human ? p.human.handle : (isOwner ? owner.handle : null);
+        const title = p.title?.display || (isOwner ? owner.title?.display : null);
+        return `<span class="rlo-lp">${esc(p.name)}${club.bots ? ` <small>${Number(p.rating) || ''}</small>` : ''}${humanLabel ? ` <small class="rlo-human">(${esc(humanLabel)})</small>` : ''}${title ? ` <span class="rlo-tag">${esc(title)}</span>` : ''}</span>`;
+      }).join('');
     };
-    return `<div class="rlo-lineups"><div>${three(s.hostClub)}</div><div>${three(s.guestClub)}</div></div>`;
+    return `<div class="rlo-lineups"><div>${three(s.hostClub, s.host)}</div><div>${three(s.guestClub, s.guest)}</div></div>`;
   }
 
   // ---------- Carreira Online ----------
@@ -1146,7 +1325,7 @@ function start() {
   function careerClubsHtml(L) {
     return `<div class="rlo-cc-clubs">${L.clubs.map((c) => `<div class="rlo-cc-club${c.key === L.mine ? ' mine' : ''}">${ccCrest(L, c)}
       <div><div class="rlo-cc-club-name">${esc(c.name)}</div><div class="msg-date">${c.kind === 'bot' ? 'Bots' : c.humans.map((h) => esc(h.handle)).join(', ')}</div>
-      <ul>${c.starters.map((p) => `<li>${esc(p.name)} <b>${p.human ? esc(p.human) : p.rating}</b></li>`).join('')}</ul></div></div>`).join('')}</div>`;
+      <ul>${c.starters.map((p) => `<li>${esc(p.name)} <b>${p.human ? esc(p.human) : p.rating}</b>${p.title?.display ? ` <span class="rlo-tag">${esc(p.title.display)}</span>` : ''}</li>`).join('')}</ul></div></div>`).join('')}</div>`;
   }
 
   function careerRoundsHtml(L) {
@@ -1217,7 +1396,7 @@ function start() {
     // Standings, with the Hub's tabs.
     const views = { table: [esc(L.name), careerTableHtml], playoffs: ['Playoffs', careerPlayoffsHtml], rounds: ['Rodadas', careerRoundsHtml], clubs: ['Clubes', careerClubsHtml] };
     const sv = views[st.ccView] ? st.ccView : 'table';
-    const stand = `<div class="card fifa stand-card rlo-cc-stand clickable" data-act="cc-big" role="button" tabindex="0" title="Ver a classificação maior"><div class="card-h">Classificação<span class="card-meta">Clique para ampliar</span></div>
+    const stand = `<div class="card fifa stand-card rlo-cc-stand"><div class="card-h clickable" data-act="cc-big" role="button" tabindex="0" title="Ver a classificação maior">Classificação<span class="card-meta">Ampliar ↗</span></div>
       <div class="ptabs">${Object.entries(views).map(([k, [label]]) => ptab(k, label, 'cc-view', sv)).join('')}</div>
       <div class="card-b">${views[sv][1](L)}</div></div>`;
 
@@ -1403,9 +1582,13 @@ function start() {
     const played = r?.games || [];
     const hw = played.filter((g) => g.hostGoals > g.guestGoals).length;
     const seriesNow = bo > 1 && r ? `<p class="doc-intro">MD${bo} · jogo <b>${Number(r.game) || 1}</b> · série <b>${hw} x ${played.length - hw}</b>${played.length ? ` (${played.map((g) => `${g.hostGoals}-${g.guestGoals}`).join(', ')})` : ''}</p>` : '';
+    const fsmStates = ['LOBBY', 'PREPARING', 'COUNTDOWN', 'IN_GAME', 'MATCH_END', 'NEXT_MATCH'];
+    const curFsm = s.matchState?.state || r?.matchState || 'LOBBY';
+    const fsmIdx = fsmStates.indexOf(curFsm);
+    const fsmHtml = `<div class="rlo-fsm">${fsmStates.map((stName, idx) => `<span class="${idx === fsmIdx ? 'now' : idx < fsmIdx ? 'done' : ''}">${stName}</span>`).join('')}</div>`;
     const asking = running && r.asking;
     return `<div class="card rlo-scrim" id="rlo-scrim-${s.id}"><div class="card-h">${s.career ? 'Jogo da Carreira Online' : 'Scrim ao vivo'}${bo > 1 ? ` · MD${bo}` : ''}<span class="card-meta">Você é o time ${side === 'host' ? 'azul' : 'laranja'}${mate ? ` (elenco de ${esc((side === 'host' ? s.host : s.guest).handle)})` : ''}${relay}</span></div><div class="card-b">
-      ${tag} ${vs(s)}${lineups(s)}
+      ${tag} ${vs(s)}${lineups(s)}${fsmHtml}
       ${s.status === 'disputed' ? '<p class="doc-intro rlo-warn">Os placares enviados não batem. Confiram e enviem de novo.</p>' : ''}
       <p class="doc-intro">Você joga com <b>${esc(me?.name || 'seu jogador')}</b>. Os outros titulares dos dois clubes entram como os bots do modo carreira, cada um no nível do seu elenco, seguindo as táticas do seu time; um amigo titular joga com o carro dele. ${s.vsBots ? `O time de bots joga na dificuldade máxima. Você tem um timeout por série.` : 'Cada time tem um timeout por série.'}</p>
       ${mate ? '<p class="doc-intro">Você entra direto na partida do anfitrião: seu PC precisa estar na mesma rede que o dele (Radmin VPN ou LAN). O placar quem envia são os donos dos clubes.</p>' : ''}
@@ -1482,6 +1665,17 @@ function start() {
 
   function onInput(e) {
     const k = e.target.dataset.key;
+    if (k && k.startsWith('rm-')) {
+      const f = k.slice(3);
+      if (f in st.rmForm) st.rmForm[f] = e.target.value;
+      return;
+    }
+    if (k && k.startsWith('mm-')) {
+      const f = k.slice(3);
+      if (f === 'mode') st.mmForm.mode = e.target.value;
+      if (f === 'bo') st.mmForm.bestOf = e.target.value;
+      return;
+    }
     if (k && k.startsWith('cf-')) {
       const field = k.slice(3);
       if (field in st.cf) st.cf[field] = e.target.value;
@@ -1531,6 +1725,9 @@ function start() {
     const k = e.target.dataset.key;
     if (k === 'nick') act('set-nick');
     if (k === 'room-ip') act('join-room');
+    if (k === 'oh-room-ip') act('join-room', { src: 'rlo-oh-room-ip' });
+    if (k === 'rm-name') act('room-create');
+    if (k === 'rm-code') act('room-join-code');
   }
 
   function onClick(e) {
@@ -1658,19 +1855,54 @@ function start() {
       case 'oh-bots-bo': st.bots.bo = String(Number(ds.v) || 3); return render();
       case 'oh-bots-start': st.bots.kind = 'team'; return act('bots-start', ds);
       case 'open-career': return openTab('career');
-      case 'view': { const order = ['home', 'club', 'scrims', 'account']; const back = order.indexOf(ds.view) < order.indexOf(st.view); st.view = ds.view; render(); return slide(back); }
-      case 'set-nick': return run(async () => { Object.assign(st, await api('setNick', { nick: val('rlo-nick') })); st.view = 'home'; });
+      case 'view': { const order = ['home', 'rooms', 'club', 'scrims', 'account']; const back = order.indexOf(ds.view) < order.indexOf(st.view); st.view = ds.view; if (ds.view === 'rooms' && st.connected) getRooms().then((l) => { st.roomList = l; render(); }); render(); return slide(back); }
+      case 'reconnect': return run(async () => { Object.assign(st, await api('reconnect')); toast('Reconectando ao servidor…'); }, 'reconnect');
+      case 'mm-join': return run(async () => { st.matchmaking = await call('matchmaking.join', { mode: st.mmForm.mode, bestOf: Number(st.mmForm.bestOf) || 3 }); toast('Na fila de matchmaking!'); }, 'mm');
+      case 'mm-leave': return run(async () => { st.matchmaking = await call('matchmaking.leave'); toast('Saiu da fila.'); }, 'mm');
+      case 'room-create': return run(async () => {
+        st.activeRoom = await call('room.create', { name: st.rmForm.name.trim(), password: st.rmForm.password, mode: st.rmForm.mode, bestOf: Number(st.rmForm.bestOf) || 3, maxPlayers: Number(st.rmForm.maxPlayers) || 6 });
+        st.rmForm.name = ''; st.rmForm.password = '';
+        toast(`Sala ${st.activeRoom.name} criada! Código: ${st.activeRoom.code}`);
+      }, 'room-create');
+      case 'room-join-code': return run(async () => {
+        const code = (st.rmForm.code || val('rlo-rm-code')).trim().toUpperCase();
+        if (!code) { toast('Digite o código da sala.'); return; }
+        st.activeRoom = await call('room.join', { code });
+        st.rmForm.code = '';
+        toast(`Entrou na sala ${st.activeRoom.name}!`);
+      }, 'room-join');
+      case 'room-join-id': return run(async () => {
+        const target = (st.roomList || []).find((x) => x.id === id);
+        let password = '';
+        if (target?.hasPassword) { password = prompt('Senha da sala:') ?? ''; if (!password) return; }
+        st.activeRoom = await call('room.join', { roomId: id, password });
+        toast(`Entrou na sala ${st.activeRoom.name}!`);
+      }, 'room-join');
+      case 'room-refresh': return run(async () => { st.roomList = await getRooms(); }, 'room-refresh');
+      case 'room-team': return run(async () => { st.activeRoom = await call('room.team', { team: ds.v }); }, 'room-team');
+      case 'room-ready': return run(async () => { st.activeRoom = await call('room.ready'); }, 'room-ready');
+      case 'room-leave': return run(async () => { await call('room.leave'); st.activeRoom = null; st.roomList = await getRooms(); }, 'room-leave');
+      case 'room-close': return run(async () => { await call('room.close'); st.activeRoom = null; st.roomList = await getRooms(); toast('Sala encerrada.'); }, 'room-close');
+      case 'room-start': return run(async () => {
+        const out = await call('room.start', {}, `rs-${st.activeRoom?.id}-${Date.now()}`);
+        if (out?.room) st.activeRoom = out.room;
+        st.view = 'scrims';
+        toast('Partida da sala iniciada! Preparando Rocket League…');
+      }, 'room-start');
+      case 'copy-code': navigator.clipboard.writeText(ds.code).then(() => toast('Código copiado!'), () => toast(ds.code)); return;
+      case 'set-nick': return run(async () => { resetRoomState(); Object.assign(st, await api('setNick', { nick: val('rlo-nick') })); st.view = 'home'; }, 'set-nick');
       case 'join-room': return run(async () => {
-        Object.assign(st, await api('joinRoom', { ip: ds.ip || val(ds.src || 'rlo-room-ip') }), { friends: [], club: null, scrims: [], botTeams: null });
-        toast('Entrando na sala do amigo…');
-      });
-      case 'leave-room': return run(async () => { Object.assign(st, await api('leaveRoom'), { friends: [], club: null, scrims: [], botTeams: null }); });
+        resetRoomState();
+        Object.assign(st, await api('joinRoom', { ip: ds.ip || val(ds.src || 'rlo-room-ip') }));
+        toast('Conectando ao servidor/sala…');
+      }, 'room-connect');
+      case 'leave-room': return run(async () => { resetRoomState(); Object.assign(st, await api('leaveRoom')); }, 'room-connect');
       case 'copy-ip': navigator.clipboard.writeText(ds.ip).then(() => toast('IP copiado!'), () => toast(ds.ip)); return;
       case 'copy-handle': navigator.clipboard.writeText(handle(st.user)).then(() => toast('Copiado!'), () => toast(handle(st.user))); return;
       case 'friend-accept': return run(async () => { st.friends = await call('friends.respond', { userId: id, accept: true }); });
       case 'friend-decline': return run(async () => { st.friends = await call('friends.respond', { userId: id, accept: false }); });
       case 'friend-remove': return run(async () => { st.friends = await call('friends.remove', { userId: id }); });
-      case 'friend-club': return run(async () => { st.viewClub = { handle: ds.handle, club: await call('club.of', { userId: id }) }; });
+      case 'friend-club': return run(async () => { st.ccBig = false; st.viewClub = { handle: ds.handle, club: await call('club.of', { userId: id }) }; }, 'friend-club');
       case 'close-club': st.viewClub = null; return render();
       case 'invite-open': st.inviteFor = st.inviteFor === id ? null : id; return render();
       case 'invite-send': return run(async () => {
@@ -1931,4 +2163,16 @@ const CSS = `
 .rlo-cc-club{display:flex;gap:12px;align-items:flex-start;padding:12px;background:var(--raise)}.rlo-cc-club.mine{box-shadow:inset 3px 0 0 var(--accent)}
 .rlo-cc-club-name{font-weight:800;text-transform:uppercase;letter-spacing:.04em}.rlo-cc-club ul{list-style:none;margin:6px 0 0;padding:0;font-size:var(--f-small);color:var(--text-dim)}.rlo-cc-club li b{color:var(--text)}
 .rlo-cc-fact{margin:0 0 8px;color:var(--text-dim);line-height:1.45}.rlo-cc-fact b{color:var(--text)}.rlo-cc-buttons{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.rlo-net-pill{display:inline-flex;align-items:center;vertical-align:middle;margin-left:10px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.04em;background:rgba(255,255,255,.1);color:var(--text-dim)}
+.rlo-net-pill.good{background:rgba(60,207,90,.16);color:#4ee36e}
+.rlo-net-pill.mid{background:rgba(255,176,32,.18);color:#ffca57}
+.rlo-net-pill.bad{background:rgba(255,77,94,.2);color:#ff7b8a}
+.rlo-fsm{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 4px}
+.rlo-fsm span{font-size:10px;font-weight:800;letter-spacing:.08em;padding:3px 8px;border-radius:4px;background:rgba(255,255,255,.06);color:var(--text-dim)}
+.rlo-fsm span.done{background:rgba(60,207,90,.16);color:#4ee36e}
+.rlo-fsm span.now{background:var(--accent,#ff2f7a);color:#fff}
+.rlo-diag{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:8px 0}
+.rlo-diag>div{background:var(--raise,#222a36);padding:10px 12px;border-radius:8px;display:flex;flex-direction:column;gap:3px}
+.rlo-diag span{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--text-dim)}
+.rlo-diag b{font-size:15px}
 `;

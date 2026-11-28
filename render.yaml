@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: rl-career-online-server
+    runtime: docker
+    rootDir: server
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8787"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: ROOM_MODE
+        value: "0"
+      - key: DATA_DIR
+        value: "/tmp/rl-career-data"

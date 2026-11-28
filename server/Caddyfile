@@ -1,0 +1,5 @@
+# Substitua pelo seu domínio (ex.: rl.meudominio.com) apontado para o IP desta VPS.
+# O Caddy gera e renova o certificado HTTPS/WSS automaticamente.
+rl.seudominio.com {
+    reverse_proxy rl-career-server:8787
+}

@@ -1,0 +1,34 @@
+services:
+  rl-career-server:
+    build: .
+    container_name: rl-career-online-server
+    restart: unless-stopped
+    environment:
+      PORT: "8787"
+      DATA_DIR: "/data"
+      TRUST_PROXY: "1"
+      ROOM_MODE: "0"
+    ports:
+      - "8787:8787"
+    volumes:
+      - rl_career_data:/data
+
+  # Opcional: descomente se tiver um domínio apontado para esta VPS (HTTPS/WSS automático via Let's Encrypt)
+  # caddy:
+  #   image: caddy:2-alpine
+  #   container_name: rl-career-caddy
+  #   restart: unless-stopped
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   volumes:
+  #     - ./Caddyfile:/etc/caddy/Caddyfile:ro
+  #     - caddy_data:/data
+  #     - caddy_config:/config
+  #   depends_on:
+  #     - rl-career-server
+
+volumes:
+  rl_career_data:
+  # caddy_data:
+  # caddy_config:

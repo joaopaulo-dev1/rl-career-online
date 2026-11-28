@@ -86,7 +86,11 @@ function createLeague(deps) {
       key: c.key, kind: c.kind, name: club.name, abbrev: club.abbrev, colors: club.colors, hasLogo: !!c.logo,
       owner: c.owner ? { userId: c.owner, handle: handleOf(user(c.owner)) } : null,
       humans: (c.humans || []).map((id) => ({ userId: id, handle: handleOf(user(id)) })),
-      starters: starters.map((p) => ({ name: p.name, rating: p.rating, nation: p.nation || '', ...(p.human ? { human: p.human.handle } : p.id === club.me && c.kind === 'human' ? { human: handleOf(user(c.owner)) } : {}) })),
+      starters: starters.map((p) => ({
+        name: p.name, rating: p.rating, nation: p.nation || '',
+        ...(p.title ? { title: p.title } : {}),
+        ...(p.human ? { human: p.human.handle } : p.id === club.me && c.kind === 'human' ? { human: handleOf(user(c.owner)) } : {}),
+      })),
     };
   }
 

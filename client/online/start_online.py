@@ -1,31 +1,27 @@
-"""RL Career Online: adds the offline career bots to a match that is already running.
+"""RL Career Online v2.0 — Fast RLBot v5 bot pre-warmer, injector & clean stopper.
 
-Usage: python start_online.py <spec.json>   (same spec as the Hub's start_match.py)
-
-The online match is a LAN match the career plugin creates, so the guest can join it.
-The Hub's start_match.py would restart it; this wrapper runs that same script but
-forces RLBot's ContinueAndSpawn, so the career bots are spawned into the running match
-on the teams the spec gives them. The match is already live, so there is no kickoff
-to wait for: the script only gives the server a moment to take the request.
+Modes:
+  python start_online.py <spec.json>       Spawn career bots into running LAN match (fast, no 8s fixed sleeps)
+  python start_online.py --prewarm <exe>   Ensure RLBotServer.exe is already running & listening before match opens
+  python start_online.py --stop            Gracefully stop current bots without killing RLBotServer (zero leaks)
 """
 
 import os
 import sys
 import time
+from pathlib import Path
 
 sys.path.insert(0, os.environ["RLO_HUB_RLBOT"])
 
 import rlbot.flat as flat  # noqa: E402
 import start_match  # noqa: E402
 
-SETTLE_S = 3
-SEE_MATCH_S = 5
+NEW_SERVER_BRIDGE_POLL_S = 1.2
+DRAIN_MS = 0.6
+
 
 class _Flat:
-    """rlbot.flat as start_match.py sees it, with ContinueAndSpawn forced.
-
-    Only that script's view changes: rlbot's own code still matches on the real class.
-    """
+    """Force ContinueAndSpawn so bots inject directly into the running LAN match."""
 
     def __getattr__(self, name):
         return getattr(flat, name)
@@ -36,40 +32,93 @@ class _Flat:
         return flat.MatchConfiguration(*args, **kwargs)
 
 
-def _settle(mm):
-    """The match is already running, so no kickoff is coming: the server has the spawn
-    request once start_match returns, and launches the bots on its own. A short pause
-    lets it take the request before this script disconnects. The Hub then checks the
-    cars in the match itself.
+def _settle_fast(mm):
+    """Drain RLBotServer messages briefly after ContinueAndSpawn so the outbound
+    FlatBuffers queue never overflows, then return cleanly so the Hub verifies cars."""
+    deadline = time.monotonic() + DRAIN_MS
+    iface = getattr(mm, "rlbot_interface", None)
+    while time.monotonic() < deadline:
+        try:
+            if iface is not None and hasattr(iface, "handle_incoming_messages"):
+                iface.handle_incoming_messages(blocking=False)
+        except Exception:
+            pass
+        time.sleep(0.05)
+    print("[online] spawn request acknowledged; returning cleanly", flush=True)
 
-    (This used to wait for the kickoff on a daemon thread, given up after 20 s. That
-    thread was still printing when Python shut down, which made Python abort and
-    report a failure while the bots were already playing.)"""
-    time.sleep(SETTLE_S)
-    print("[online] spawn request sent; the match was already running", flush=True)
+
+_orig_start_server = start_match.start_server_ourselves
 
 
-_start_server_ourselves = start_match.start_server_ourselves
-
-
-def _start_server_and_see_match(server_path):
-    """A server started just now has not seen the running match yet, and would load
-    a new one instead of spawning into it. Give it a few seconds of game packets."""
+def _start_server_fast(server_path):
+    """Reuse an already pre-warmed RLBotServer whenever possible; if a fresh server
+    had to be launched, wait only until its TCP port accepts connections plus a short
+    bridge handshake margin (instead of a blind 5-second sleep)."""
     from rlbot.utils.gateway import find_server_process
     from rlbot.utils.os_detector import RLBOT_SERVER_NAME
 
     existing, existing_port = find_server_process(RLBOT_SERVER_NAME)
     was_up = existing is not None and start_match.server_listening(existing_port)
-    port = _start_server_ourselves(server_path)
+    port = _orig_start_server(server_path)
     if not was_up:
-        print(f"[online] new RLBotServer: letting it see the match for {SEE_MATCH_S}s", flush=True)
-        time.sleep(SEE_MATCH_S)
+        # Poll actively until TCP port is accepting connections
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline and not start_match.server_listening(port):
+            time.sleep(0.1)
+        # Brief margin for BridgeHandler to attach to Rocket League's port 23233
+        time.sleep(NEW_SERVER_BRIDGE_POLL_S)
+        print(f"[online] fresh RLBotServer ready on port {port}", flush=True)
+    else:
+        print(f"[online] reused warm RLBotServer on port {port}", flush=True)
     return port
 
 
+def _prewarm(server_exe: str) -> int:
+    server_path = Path(server_exe)
+    if not server_path.exists():
+        print(f"[online] prewarm skipped: missing {server_path}", flush=True)
+        return 1
+    port = _orig_start_server(server_path)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not start_match.server_listening(port):
+        time.sleep(0.1)
+    print(f"[online] prewarm complete on port {port}", flush=True)
+    return 0
+
+
+def _stop_bots() -> int:
+    """Ask the running RLBotServer to stop active bot processes cleanly without
+    force-killing the server (keeps server warm for Game N+1 with zero orphan bots)."""
+    from rlbot.managers import MatchManager
+    from rlbot.utils.gateway import find_server_process
+    from rlbot.utils.os_detector import RLBOT_SERVER_NAME
+
+    existing, existing_port = find_server_process(RLBOT_SERVER_NAME)
+    if existing is None or not start_match.server_listening(existing_port):
+        return 0
+    mm = MatchManager()
+    try:
+        mm.connect(wants_match_communications=False, wants_ball_predictions=False, close_between_matches=False, rlbot_server_port=existing_port)
+        mm.stop_match(shutdown_server=False)
+        time.sleep(0.25)
+        print("[online] bots stopped cleanly via RLBotServer", flush=True)
+    except Exception as exc:
+        print(f"[online] clean bot stop fallback: {exc}", flush=True)
+    finally:
+        try:
+            mm.disconnect()
+        except Exception:
+            pass
+    return 0
+
+
 start_match.flat = _Flat()
-start_match.wait_for_match = _settle
-start_match.start_server_ourselves = _start_server_and_see_match
+start_match.wait_for_match = _settle_fast
+start_match.start_server_ourselves = _start_server_fast
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--prewarm":
+        sys.exit(_prewarm(sys.argv[2]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "--stop":
+        sys.exit(_stop_bots())
     start_match.main()

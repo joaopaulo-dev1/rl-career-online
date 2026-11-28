@@ -14,6 +14,6 @@ if not exist "%OBJ%\imgui\imgui.cpp" powershell -NoProfile -Command "Expand-Arch
 cl /nologo /std:c++17 /O2 /EHsc /MD /LD /W3 /DNDEBUG /DWIN32_LEAN_AND_MEAN ^
   /I"%SDK%\include" /I"%OBJ%" /Fo"%OBJ%\\" "%~dp0RLCareerOnline.cpp" ^
   "%OBJ%\imgui\imgui.cpp" "%OBJ%\imgui\imgui_draw.cpp" "%OBJ%\imgui\imgui_widgets.cpp" ^
-  /link /OUT:"%OUT%\RLCareerOnline.dll" /IMPLIB:"%OBJ%\RLCareerOnline.lib" "%SDK%\lib\pluginsdk.lib" || exit /b 1
+  /link /OUT:"%OUT%\RLCareerOnline.dll" /IMPLIB:"%OBJ%\RLCareerOnline.lib" "%SDK%\lib\pluginsdk.lib" ws2_32.lib || exit /b 1
 del "%OUT%\RLCareerOnline.exp" 2>nul
 echo Built %OUT%\RLCareerOnline.dll

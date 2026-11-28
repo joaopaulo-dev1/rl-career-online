@@ -16,7 +16,7 @@ const MARK = 'rlOnlinePatch';
 const PATCH_VERSION = 1;
 const ONLINE_FILES = ['entry.js', 'main.js', 'game.js', 'preload.js', 'update.js', 'config.json', 'start_online.py', 'RLCareerOnline.dll',
   // The room every Hub opens: the online server, run inside the Hub.
-  'lobby/server.js', 'lobby/store.js', 'lobby/league.js'];
+  'lobby/server.js', 'lobby/store.js', 'lobby/league.js', 'lobby/match-manager.js'];
 
 const [, , cmd = 'status', asarArg] = process.argv;
 // Run by the Hub's own exe, the Hub is wherever that exe is (any install folder); run by

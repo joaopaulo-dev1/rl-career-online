@@ -39,7 +39,7 @@ test('room: everyone who joins is friends with everyone, and it is all kept in t
 });
 
 test('the Hub ships the same server it is tested with', () => {
-  for (const f of ['server.js', 'store.js', 'league.js']) {
+  for (const f of ['server.js', 'store.js', 'league.js', 'match-manager.js']) {
     const want = fs.readFileSync(path.join(__dirname, '..', 'server', f), 'utf8');
     const got = fs.readFileSync(path.join(__dirname, '..', 'client', 'online', 'lobby', f), 'utf8');
     assert.ok(got === want, `client/online/lobby/${f} differs from server/${f}: copy it again`);
