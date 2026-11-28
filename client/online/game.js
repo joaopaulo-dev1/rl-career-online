@@ -285,7 +285,8 @@ function localAddrs() {
   return list.sort((a, b) => b.score - a.score);
 }
 
-const isVpnIp = (ip) => /^(25\.|26\.)/.test(String(ip || '')); // Radmin/Hamachi (often 200ms EU relay); Tailscale 100.64-127.x uses São Paulo DERP (~25-40ms)!
+const isVpnIp = (ip) => /^(25\.|26\.)/.test(String(ip || '')); // Radmin/Hamachi (often 200ms EU relay)
+const isTailscaleIp = (ip) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(String(ip || ''));
 
 function directHostCandidates(hostAddrs, { includeVpn = true } = {}) {
   const theirs = (Array.isArray(hostAddrs) ? hostAddrs : []).map(String).filter((ip) => IPV4.test(ip) && !ip.startsWith('169.254.'));
@@ -295,11 +296,13 @@ function directHostCandidates(hostAddrs, { includeVpn = true } = {}) {
     if (!includeVpn && isVpnIp(mine.address)) continue;
     const mask = ipNum(mine.netmask);
     if (!mask) continue;
+    const mineTs = isTailscaleIp(mine.address);
     for (const ip of theirs) {
       if (!includeVpn && isVpnIp(ip)) continue;
-      if (ip !== mine.address && (ipNum(ip) & mask) === (ipNum(mine.address) & mask)) {
-        if (!hits.includes(ip)) hits.push(ip);
-      }
+      if (ip === mine.address) continue;
+      // Windows Tailscale adapter reports /32 netmask, so match any two peers in 100.64.0.0/10 directly!
+      const sameNet = (mineTs && isTailscaleIp(ip)) || ((ipNum(ip) & mask) === (ipNum(mine.address) & mask));
+      if (sameNet && !hits.includes(ip)) hits.push(ip);
     }
   }
   return hits;
