@@ -285,7 +285,7 @@ function localAddrs() {
   return list.sort((a, b) => b.score - a.score);
 }
 
-const isVpnIp = (ip) => /^(25\.|26\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(String(ip || ''));
+const isVpnIp = (ip) => /^(25\.|26\.)/.test(String(ip || '')); // Radmin/Hamachi (often 200ms EU relay); Tailscale 100.64-127.x uses São Paulo DERP (~25-40ms)!
 
 function directHostCandidates(hostAddrs, { includeVpn = true } = {}) {
   const theirs = (Array.isArray(hostAddrs) ? hostAddrs : []).map(String).filter((ip) => IPV4.test(ip) && !ip.startsWith('169.254.'));

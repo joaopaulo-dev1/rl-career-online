@@ -996,21 +996,19 @@ async function liveRun(s, r) {
         await waitFor(() => signals().addr?.game === n, 8000, null);
         r.armed = true;
         const addr = signals().addr?.game === n ? signals().addr : null;
-        // On a low-latency Dedicated Server (e.g. São Paulo ~19ms), NEVER let Radmin VPN's
-        // overseas relay (~200ms) hijack the connection before our low-latency Dedicated Relay!
-        const lanOnly = game.directHostCandidates(addr?.addrs, { includeVpn: false });
-        const vpnOnly = game.directHostCandidates(addr?.addrs, { includeVpn: true }).filter((ip) => !lanOnly.includes(ip));
+        const lanOrTailscale = game.directHostCandidates(addr?.addrs, { includeVpn: false });
+        const radminOnly = game.directHostCandidates(addr?.addrs, { includeVpn: true }).filter((ip) => !lanOrTailscale.includes(ip));
         const relayTarget = live?.joinPort ? { host: '127.0.0.1', port: live.joinPort, kind: 'relay' } : null;
-        const preferDedicatedRelay = serverMode === 'dedicated' && relayTarget && (netDiag.pingMs == null || netDiag.pingMs < 95);
-        const targets = preferDedicatedRelay
+        // Order: 1) Same LAN or Tailscale (São Paulo ~25-40ms) -> 2) Dedicated Relay -> 3) Radmin fallback
+        const targets = serverMode === 'dedicated' && relayTarget
           ? [
-            ...lanOnly.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
+            ...lanOrTailscale.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
             relayTarget,
-            ...vpnOnly.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
+            ...radminOnly.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
           ]
           : [
-            ...lanOnly.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
-            ...vpnOnly.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
+            ...lanOrTailscale.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
+            ...radminOnly.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
             ...(relayTarget ? [relayTarget] : []),
           ];
         if (!targets.length) throw new Error('Nenhum caminho de rede disponível para conectar ao anfitrião.');
