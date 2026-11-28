@@ -1,5 +1,5 @@
-app = "rl-career-online-server"
-primary_region = "gru" # São Paulo (menor ping para Brasil / América do Sul)
+app = "rl-career-online-br"
+primary_region = "gru" # São Paulo, Brasil (15-35ms)
 
 [build]
   dockerfile = "Dockerfile"
@@ -23,6 +23,11 @@ primary_region = "gru" # São Paulo (menor ping para Brasil / América do Sul)
     grace_period = "10s"
     method = "GET"
     path = "/health"
+
+[[vm]]
+  memory = "256mb"
+  cpu_kind = "shared"
+  cpus = 1
 
 [[mounts]]
   source = "rl_career_data"
