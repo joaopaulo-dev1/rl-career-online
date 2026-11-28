@@ -668,11 +668,13 @@ function start() {
     const asks = st.friends.filter((f) => f.status === 'incoming').length;
     return `<div class="card fifa rlo-oh-friends"><div class="card-h">Amigos<span class="card-meta">${fr.filter((f) => f.online).length} online</span></div><div class="card-b">
       ${asks ? `<button class="btn primary rlo-sm rlo-oh-asks" data-act="toggle-panel">${asks} pedido${asks > 1 ? 's' : ''} de amizade</button>` : ''}
+      <div class="rlo-oh-join"><input data-key="oh-friend-add" id="rlo-oh-friend-add" placeholder="Adicionar amigo, ex: Nome#1234" maxlength="25" />
+        <button class="btn primary rlo-sm" data-act="friend-add" data-src="rlo-oh-friend-add"${isBusy('friend-add') ? ' disabled' : ''}>Adicionar</button></div>
       ${fr.length ? fr.slice(0, 10).map((f) => `<div class="rlo-oh-fr"><span class="rlo-status ${f.online ? 'on' : ''}"></span>
         <div class="rlo-oh-fname">${esc(f.handle)}${f.title?.display ? ` <span class="rlo-tag">${esc(f.title.display)}</span>` : ''}<small>${f.online ? `online${f.pingMs != null ? ` · ${f.pingMs}ms` : ''}` : 'offline'}</small></div>
         <button class="btn ghost rlo-sm" data-act="friend-club" data-id="${f.userId}" data-handle="${esc(f.handle)}">Clube</button>
         <button class="btn primary rlo-sm" data-act="oh-invite" data-id="${f.userId}">Scrim</button></div>`).join('')
-        : '<div class="rlo-oh-empty">Quem entra na sala vira seu amigo. Passe o seu IP, ou conecte-se a um servidor/sala.</div>'}
+        : '<div class="rlo-oh-empty">Adicione seus amigos pelo nick#tag acima (ex.: <b>' + esc(handle(st.user)) + '</b>).</div>'}
       <div class="rlo-oh-go"><button class="btn ghost rlo-sm" data-act="toggle-panel">Todos os amigos</button></div></div></div>`;
   }
 
@@ -774,20 +776,22 @@ function start() {
       const out = st.friends.filter((f) => f.status === 'outgoing');
       const fr = st.friends.filter((f) => f.status === 'friend').sort((a, b) => b.online - a.online || a.handle.localeCompare(b.handle));
       const row = (f, sub, acts) => `<div class="offer-row"><span class="rlo-status ${f.online ? 'on' : ''}"></span>
-        <div class="offer-text"><div class="offer-name">${esc(f.handle)}</div><div class="offer-sub">${sub}</div></div><div class="offer-act">${acts}</div></div>`;
+        <div class="offer-text"><div class="offer-name">${esc(f.handle)}${f.title?.display ? ` <span class="rlo-tag">${esc(f.title.display)}</span>` : ''}</div><div class="offer-sub">${sub}</div></div><div class="offer-act">${acts}</div></div>`;
       body = `
         <p class="doc-intro">Você: <b>${esc(handle(st.user))}</b> <button class="btn ghost rlo-sm" data-act="copy-handle">Copiar</button></p>
-        ${roomSection()}
+        <div class="rlo-addrow"><label class="field"><span>Adicionar amigo (nick#1234)</span><input data-key="panel-friend-add" id="rlo-panel-friend-add" placeholder="Ex: Amigo#1234" maxlength="25" /></label>
+          <button class="btn primary" data-act="friend-add" data-src="rlo-panel-friend-add"${isBusy('friend-add') ? ' disabled' : ''}>Enviar</button></div>
         ${inc.length ? `<div class="bench-head">Pedidos recebidos</div>${inc.map((f) => row(f, 'quer ser seu amigo',
           `<button class="btn primary rlo-sm" data-act="friend-accept" data-id="${f.userId}">Aceitar</button><button class="btn ghost rlo-sm" data-act="friend-decline" data-id="${f.userId}">Recusar</button>`)).join('')}` : ''}
         <div class="bench-head">Amigos (${fr.length})</div>
-        ${fr.length ? fr.map((f) => row(f, f.online ? 'online' : 'offline',
+        ${fr.length ? fr.map((f) => row(f, f.online ? `online${f.pingMs != null ? ` · ${f.pingMs}ms` : ''}` : 'offline',
           `<button class="btn primary rlo-sm" data-act="invite-open" data-id="${f.userId}">Scrim</button>
            <button class="btn rlo-sm" data-act="friend-club" data-id="${f.userId}" data-handle="${esc(f.handle)}">Clube</button>
            <button class="btn ghost rlo-sm" data-act="friend-remove" data-id="${f.userId}" title="Remover amigo">✕</button>`)
-          + (st.inviteFor === f.userId ? inviteHtml(f) : '')).join('') : '<p class="doc-intro">Ninguém na sala ainda. Passe seu IP para um amigo entrar, ou entre na sala dele.</p>'}
+          + (st.inviteFor === f.userId ? inviteHtml(f) : '')).join('') : '<p class="doc-intro">Nenhum amigo ainda. Digite o nick#tag do amigo acima e clique em Enviar!</p>'}
         ${out.length ? `<div class="bench-head">Pedidos enviados</div>${out.map((f) => row(f, 'aguardando resposta',
-          `<button class="btn ghost rlo-sm" data-act="friend-remove" data-id="${f.userId}">Cancelar</button>`)).join('')}` : ''}`;
+          `<button class="btn ghost rlo-sm" data-act="friend-remove" data-id="${f.userId}">Cancelar</button>`)).join('')}` : ''}
+        ${roomSection()}`;
     }
     return `<div class="card"><div class="card-h">Amigos<button class="btn ghost rlo-sm rlo-x" data-act="toggle-panel" title="Fechar">✕</button></div><div class="card-b">${body}</div></div>`;
   }
@@ -1726,6 +1730,8 @@ function start() {
     if (k === 'nick') act('set-nick');
     if (k === 'room-ip') act('join-room');
     if (k === 'oh-room-ip') act('join-room', { src: 'rlo-oh-room-ip' });
+    if (k === 'oh-friend-add') act('friend-add', { src: 'rlo-oh-friend-add' });
+    if (k === 'panel-friend-add') act('friend-add', { src: 'rlo-panel-friend-add' });
     if (k === 'rm-name') act('room-create');
     if (k === 'rm-code') act('room-join-code');
   }
@@ -1899,6 +1905,15 @@ function start() {
       case 'leave-room': return run(async () => { resetRoomState(); Object.assign(st, await api('leaveRoom')); }, 'room-connect');
       case 'copy-ip': navigator.clipboard.writeText(ds.ip).then(() => toast('IP copiado!'), () => toast(ds.ip)); return;
       case 'copy-handle': navigator.clipboard.writeText(handle(st.user)).then(() => toast('Copiado!'), () => toast(handle(st.user))); return;
+      case 'friend-add': return run(async () => {
+        const src = ds.src || 'rlo-panel-friend-add';
+        const input = document.getElementById(src);
+        const h = (input?.value || '').trim();
+        if (!h) { toast('Digite o nick#tag do amigo (ex: Nome#1234).'); return; }
+        st.friends = await call('friends.request', { handle: h });
+        if (input) input.value = '';
+        toast(`Pedido de amizade enviado para ${h}!`);
+      }, 'friend-add');
       case 'friend-accept': return run(async () => { st.friends = await call('friends.respond', { userId: id, accept: true }); });
       case 'friend-decline': return run(async () => { st.friends = await call('friends.respond', { userId: id, accept: false }); });
       case 'friend-remove': return run(async () => { st.friends = await call('friends.remove', { userId: id }); });
