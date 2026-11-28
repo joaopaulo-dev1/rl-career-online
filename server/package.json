@@ -1,0 +1,17 @@
+{
+  "name": "rl-career-online-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Online mode server for RL Career Hub: accounts (nick#1234), friends, clubs, scrims, game relay",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test ../test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
