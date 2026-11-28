@@ -126,6 +126,20 @@ A aba **Online** abre agora no **Início**, uma tela só com o que se usa sempre
 
 As telas completas continuam nas abas **Meu clube**, **Scrims** (time de bots personalizado e overall dos bots) e **Sala**.
 
+## Atualização automática (1.1.0)
+
+Ao abrir, e a cada 3 horas, o Hub consulta a última release do repositório público
+`joaopaulo-dev1/rl-career-online-releases`. Se a versão for mais nova que `version` em
+`client/online/config.json`, ele baixa e extrai o zip em segundo plano (em `%APPDATA%\RL Career Hub\online\update`)
+e confere que o pacote é mesmo dessa versão. Aí aparece o cartão "Atualização do Online".
+**Reiniciar e atualizar** fecha o Hub; uma cópia escondida dele roda o `patch.js update` do pacote novo,
+que espera o Hub fechar, aplica e abre o Hub de novo. Na abertura seguinte o Hub avisa se deu certo ou mostra o erro.
+Sem internet ou sem release nova, nada aparece (`online/update.js`).
+
+Para publicar uma versão: aumente `version` em `client/online/config.json`, faça o commit e rode
+`.\release.ps1 -Notes "o que mudou"`. Quem tem a 1.0 precisa instalar a 1.1.0 uma vez pelo `Aplicar-Online.bat`.
+Quando o próprio RL Career Hub se atualiza, o Modo Online sai junto e precisa do `Aplicar-Online.bat` de novo.
+
 ## Correções (28/11)
 
 - **"O plugin online do BakkesMod não carregou" e a partida fica no lobby**: o Hub mandava carregar o plugin logo depois de injetar o BakkesMod e esperava só 5 segundos. Agora ele repete o pedido e espera até uns 15 segundos. Se mesmo assim não carregar, a mensagem diz o motivo: o antivírus apagou o `rlcareeronline.dll` da pasta plugins do BakkesMod, falta o Visual C++ 2015-2022 (x64) (`vc_redist.x64.exe`, da Microsoft), o BakkesMod está desatualizado, ou a linha de erro do `bakkesmod.log`.

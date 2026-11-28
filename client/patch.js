@@ -14,7 +14,7 @@ const asar = require('./asar');
 
 const MARK = 'rlOnlinePatch';
 const PATCH_VERSION = 1;
-const ONLINE_FILES = ['entry.js', 'main.js', 'game.js', 'preload.js', 'config.json', 'start_online.py', 'RLCareerOnline.dll',
+const ONLINE_FILES = ['entry.js', 'main.js', 'game.js', 'preload.js', 'update.js', 'config.json', 'start_online.py', 'RLCareerOnline.dll',
   // The room every Hub opens: the online server, run inside the Hub.
   'lobby/server.js', 'lobby/store.js', 'lobby/league.js'];
 
@@ -99,10 +99,30 @@ function status() {
   say(`Backup: ${fs.existsSync(backupPath) ? backupPath : '(nenhum)'}`);
 }
 
-try {
-  ({ apply, restore, status }[cmd] || (() => { throw new Error('Uso: patch.js apply|restore|status'); }))();
-} catch (e) {
+// The automatic update (online/update.js starts it, hidden, from a freshly downloaded copy
+// of this folder): wait for the Hub to close, apply this version, open the Hub again. The
+// Hub is opened again even when applying fails: apply() changes nothing until it is sure.
+function update() {
+  const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const until = Date.now() + 120 * 1000;
+  while (otherHubRunning()) {
+    if (Date.now() > until) throw new Error('O RL Career Hub não fechou; a atualização fica para a próxima vez.');
+    sleep(1000);
+  }
+  sleep(1500); // the last of its files let go
+  try { apply(); } catch (e) { report(e); }
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  if (ownHub) require('child_process').spawn(process.execPath, [], { detached: true, stdio: 'ignore', env }).unref();
+}
+
+function report(e) {
   say(`ERRO: ${e.message}`);
+  if (e.code === 'EBUSY') say('Algum arquivo do Hub ainda estava em uso. Feche o RL Career Hub (inclusive na bandeja) e rode o Aplicar-Online.bat.');
   if (e.code === 'EPERM' || e.code === 'EACCES') say('Sem permissão para mudar a pasta do Hub. Clique com o botão direito no .bat e escolha "Executar como administrador".');
   process.exitCode = 1;
 }
+
+try {
+  ({ apply, restore, status, update }[cmd] || (() => { throw new Error('Uso: patch.js apply|restore|status|update'); }))();
+} catch (e) { report(e); }

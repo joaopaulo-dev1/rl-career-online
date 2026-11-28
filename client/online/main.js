@@ -11,6 +11,7 @@ const dgram = require('dgram');
 const WebSocket = require('ws');
 const game = require('./game');
 const lobby = require('./lobby/server');
+const update = require('./update');
 
 const PRELOAD = path.join(__dirname, 'preload.js');
 const LOGO_MAX_CHARS = 96 * 1024; // the server's limit for a club crest
@@ -235,7 +236,7 @@ let lastError = null; // why this Hub is not in its room (shown on the page)
 const state = () => ({
   loggedIn: !!settings.nick, nick: settings.nick || '', user, connected: ctlReady, error: lastError,
   room: { at: settings.joined || null, up: !!room?.up, error: room?.error || null, port: ROOM_PORT, addrs: roomAddrs(), recent: settings.recent || [] },
-  live: liveState(), run: runState(),
+  live: liveState(), run: runState(), update: update.view(),
 });
 
 // ---------- control socket ----------
@@ -897,6 +898,7 @@ function init() {
     dir = path.join(app.getPath('userData'), 'online');
     loadSettings();
     addPreload(session.defaultSession);
+    try { update.init(dir, { onChange: (v) => emit('update', v), log }); } catch (e) { log('updater not started:', e.message); }
     bringOldAccount().catch((e) => log('old account not read:', e.message)).finally(() => {
       openRoom();
       if (settings.joined) connect();
@@ -904,6 +906,7 @@ function init() {
   });
 
   handle('state', () => state());
+  handle('update.restart', () => update.restart());
   handle('setNick', ({ nick }) => {
     const n = String(nick || '').trim();
     if (!/^[A-Za-z0-9_]{3,16}$/.test(n)) throw new Error('Nick: 3–16 letras, números ou _.');

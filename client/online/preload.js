@@ -209,6 +209,31 @@ function start() {
     }
     if (st.newCareer === n) { st.newCareer = null; showOfflineNote(); }
   }
+  // ---------- automatic update of the Online mode ----------
+  // A newer version downloaded in the background: a card offers to restart the Hub into it.
+  const updEl = el('div', 'rlo-update');
+  updEl.hidden = true;
+  document.body.append(updEl);
+  let updLater = false;
+  function showUpdate(u) {
+    if (!u) return;
+    if (u.done && !updEl.dataset.doneShown) { updEl.dataset.doneShown = '1'; toast(`Online atualizado para a versão ${u.done}!`); }
+    if (u.error && !updEl.dataset.errShown) { updEl.dataset.errShown = '1'; toast(u.error); }
+    updEl.hidden = !u.ready || updLater;
+    if (updEl.hidden) return;
+    updEl.innerHTML = `<div class="rlo-on-k">Atualização do Online</div><div class="rlo-on-v">Versão ${esc(u.latest)} pronta</div>
+      <div class="rlo-on-sub">O Hub fecha, atualiza sozinho e abre de novo. Seus saves não são tocados.</div>
+      <div class="rlo-upd-btns"><button class="btn primary" data-upd="restart">Reiniciar e atualizar</button><button class="btn" data-upd="later">Depois</button></div>`;
+  }
+  updEl.addEventListener('click', (e) => {
+    const a = e.target.closest('[data-upd]')?.dataset.upd;
+    if (a === 'later') { updLater = true; updEl.hidden = true; }
+    if (a === 'restart') {
+      updEl.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+      api('update.restart').then(() => toast('Fechando o Hub para atualizar…'), (err) => { toast(err.message); updEl.querySelectorAll('button').forEach((b) => { b.disabled = false; }); });
+    }
+  });
+
   // Any of the hub's own tab buttons closes the online page.
   document.addEventListener('click', (e) => {
     const b = e.target.closest?.('#app [data-action="tab"]');
@@ -237,7 +262,9 @@ function start() {
   }
 
   ipcRenderer.on('online:push', (_e, { type, data }) => {
-    if (type === 'state') {
+    if (type === 'update') {
+      showUpdate(data);
+    } else if (type === 'state') {
       const was = st.connected;
       Object.assign(st, data);
       if (data.connected && !was) refreshAll().catch((e) => toast(e.message));
@@ -1728,6 +1755,7 @@ function start() {
 
   api('state').then((s) => {
     Object.assign(st, s);
+    showUpdate(s.update);
     render();
     if (s.connected) refreshAll().catch((e) => toast(e.message));
   }).catch(() => render());
@@ -1835,6 +1863,12 @@ const CSS = `
 .rlo-oh-score{font-size:var(--f-lg,17px)}
 .rlo-oh-asks{margin-bottom:8px}
 @media (max-width:1100px){.rlo-oh-steps,.rlo-oh-modes{grid-template-columns:1fr}}
+#rlo-update{position:fixed;right:20px;bottom:24px;z-index:9999;max-width:300px;padding:14px 16px;border-radius:10px;background:var(--panel, #1b2230);
+  border-left:4px solid var(--accent, #ff2f7a);box-shadow:0 10px 30px rgba(0,0,0,.45);animation:vSlide .25s ease-out}
+#rlo-update .rlo-on-k{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--accent, #ff2f7a);font-weight:800}
+#rlo-update .rlo-on-v{font-size:18px;font-weight:800;margin:2px 0 6px}
+#rlo-update .rlo-on-sub{font-size:12px;color:var(--text-dim, #9aa4b5);line-height:1.4}
+#rlo-update .rlo-upd-btns{display:flex;gap:8px;margin-top:10px}
 #rlo-offline-note{position:fixed;left:20px;bottom:24px;z-index:9999;max-width:280px;padding:14px 16px;border-radius:10px;background:var(--panel, #1b2230);
   border-left:4px solid var(--accent, #ff2f7a);box-shadow:0 10px 30px rgba(0,0,0,.45);animation:vSlideBack .25s ease-out}
 #rlo-offline-note .rlo-on-k{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--accent, #ff2f7a);font-weight:800}
