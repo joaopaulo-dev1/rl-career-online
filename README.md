@@ -126,7 +126,7 @@ A aba **Online** abre agora no **Início**, uma tela só com o que se usa sempre
 
 As telas completas continuam nas abas **Meu clube**, **Scrims** (time de bots personalizado e overall dos bots) e **Sala**.
 
-## Atualização automática (1.1.0)
+## Atualização automática (1.1.1)
 
 Ao abrir, e a cada 3 horas, o Hub consulta a última release do repositório público
 `joaopaulo-dev1/rl-career-online-releases`. Se a versão for mais nova que `version` em
@@ -135,9 +135,10 @@ e confere que o pacote é mesmo dessa versão. Aí aparece o cartão "Atualizaç
 **Reiniciar e atualizar** fecha o Hub; uma cópia escondida dele roda o `patch.js update` do pacote novo,
 que espera o Hub fechar, aplica e abre o Hub de novo. Na abertura seguinte o Hub avisa se deu certo ou mostra o erro.
 Sem internet ou sem release nova, nada aparece (`online/update.js`).
+O Hub lê `version.json` pelo link de download da release (não pela API do GitHub, limitada a 60 consultas por hora por IP). Nunca reaproveite um número de versão: o GitHub guarda em cache os links da versão apagada.
 
 Para publicar uma versão: aumente `version` em `client/online/config.json`, faça o commit e rode
-`.\release.ps1 -Notes "o que mudou"`. Quem tem a 1.0 precisa instalar a 1.1.0 uma vez pelo `Aplicar-Online.bat`.
+`.\release.ps1 -Notes "o que mudou"`. Quem tem a 1.0 precisa instalar a 1.1.1 uma vez pelo `Aplicar-Online.bat`.
 Quando o próprio RL Career Hub se atualiza, o Modo Online sai junto e precisa do `Aplicar-Online.bat` de novo.
 
 ## Correções (28/11)

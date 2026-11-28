@@ -39,7 +39,7 @@ const changed = () => { try { onChange(view()); } catch { /* page gone */ } };
 const pendingFile = () => path.join(dir, 'pending.json');
 
 async function getJson(url) {
-  const r = await fetch(url, { headers: { 'User-Agent': 'RL-Career-Online-Updater', Accept: 'application/vnd.github+json' } });
+  const r = await fetch(url, { headers: { 'User-Agent': 'RL-Career-Online-Updater' }, redirect: 'follow' });
   if (!r.ok) throw new Error(`GitHub respondeu ${r.status}`);
   return r.json();
 }
@@ -63,21 +63,21 @@ async function check() {
   if (state.busy || state.ready) return;
   state.busy = true;
   try {
-    const rel = await getJson(`https://api.github.com/repos/${REPO}/releases/latest`);
-    const latest = parse(rel.tag_name);
+    // Each release carries a small version.json (release.ps1). It is read through the
+    // download link, not GitHub's API, which allows only 60 calls an hour per IP.
+    const rel = await getJson(`https://github.com/${REPO}/releases/latest/download/version.json`);
+    const latest = parse(rel.version);
     const cur = parse(CURRENT);
-    if (!latest) throw new Error(`versão inválida no GitHub: ${rel.tag_name}`);
-    state.latest = rel.tag_name.replace(/^v/, '');
+    if (!latest) throw new Error(`versão inválida no GitHub: ${rel.version}`);
+    state.latest = latest.join('.');
     if (!cur || cmp(latest, cur) <= 0) return;
-    const asset = (rel.assets || []).find((a) => a.name === ASSET);
-    if (!asset) throw new Error(`a versão ${rel.tag_name} não tem o ${ASSET}`);
 
     const dest = path.join(dir, state.latest);
     fs.rmSync(dest, { recursive: true, force: true });
     fs.mkdirSync(dest, { recursive: true });
     const zip = path.join(dest, ASSET);
-    log('update: downloading', rel.tag_name);
-    await download(asset.browser_download_url, zip);
+    log('update: downloading', state.latest);
+    await download(`https://github.com/${REPO}/releases/download/v${state.latest}/${ASSET}`, zip);
     await unzip(zip, dest);
     const pkg = path.join(dest, PKG);
     const got = versionOf(path.join(pkg, 'online', 'config.json'));
