@@ -136,6 +136,7 @@ function createMatchManager(deps) {
       games: [],
       gameReports: new Map(), // gameNum -> { host, guest }
       participants: buildParticipants(s),
+      spectators: new Map(), // userId -> { userId, nick, tag, handle, rlName, joinedAt }
       botsPrepared: false,
       hostAddrs: [],
       startedAt: null,
@@ -197,6 +198,8 @@ function createMatchManager(deps) {
       allLoaded,
       allCleaned,
       participants,
+      spectators: [...(sess.spectators?.values() || [])],
+      spectatorCount: sess.spectators?.size || 0,
       startedAt: sess.startedAt,
       stateChangedAt: sess.stateChangedAt,
       error: sess.error,
@@ -206,10 +209,29 @@ function createMatchManager(deps) {
   function broadcastSession(sess) {
     const view = sessionView(sess);
     for (const uid of sess.participants.keys()) push(uid, 'matchState', view);
+    for (const uid of sess.spectators?.keys() || []) push(uid, 'matchState', view);
     if (sess.roomId) {
       const r = rooms.get(sess.roomId);
       if (r) broadcastRoom(r);
     }
+  }
+
+  function broadcastSpectators(sess) {
+    if (!sess) return;
+    const list = [...(sess.spectators?.values() || [])];
+    const payload = { scrimId: sess.scrimId, spectators: list };
+    for (const uid of sess.participants.keys()) push(uid, 'spectators', payload);
+    for (const uid of sess.spectators?.keys() || []) push(uid, 'spectators', payload);
+  }
+
+  function isSpectator(scrimId, userId) {
+    const sess = sessions.get(Number(scrimId));
+    return !!sess?.spectators?.has(userId);
+  }
+
+  function spectatorsOf(scrimId) {
+    const sess = sessions.get(Number(scrimId));
+    return sess?.spectators ? [...sess.spectators.keys()] : [];
   }
 
   function transition(sess, nextState, opts = {}) {
@@ -262,6 +284,7 @@ function createMatchManager(deps) {
     if (sess.state === 'LOBBY' || sess.state === 'FAILED') {
       transition(sess, 'PREPARING');
     }
+    broadcastLiveList();
     return sess;
   }
 
@@ -271,7 +294,12 @@ function createMatchManager(deps) {
     if (!TERMINAL_STATES.has(sess.state)) {
       try { transition(sess, finalState, { error }); } catch { sess.state = finalState; sess.error = error; broadcastSession(sess); }
     }
+    for (const uid of sess.spectators?.keys() || []) {
+      push(uid, 'spectateEnd', { scrimId: Number(scrimId), state: finalState });
+    }
     sessions.delete(Number(scrimId));
+    broadcastLiveList();
+    broadcastRoomList();
   }
 
   // Evaluate automatic barrier progression (PREPARING -> COUNTDOWN -> IN_GAME, NEXT_MATCH -> PREPARING).
@@ -345,6 +373,13 @@ function createMatchManager(deps) {
     const prof = profileView(userId);
     if (prof?.title && !p.title) p.title = prof.title;
     if (prof?.rlName && !p.rlName) p.rlName = prof.rlName;
+
+    if (patch.stage === 'left') {
+      p.seated = false;
+      p.loaded = false;
+      broadcastSession(sess);
+      return sessionView(sess);
+    }
 
     if (patch.stage === 'failed' && !TERMINAL_STATES.has(sess.state)) {
       transition(sess, 'FAILED', { error: p.msg || 'Falha na partida.' });
@@ -476,22 +511,70 @@ function createMatchManager(deps) {
     for (const u of q.allUsers.all()) if (isOnline(u.id)) push(u.id, 'rooms', list);
   }
 
+  function listLiveMatches() {
+    const out = [];
+    for (const sess of sessions.values()) {
+      if (TERMINAL_STATES.has(sess.state)) continue;
+      const s = q.scrim.get(sess.scrimId);
+      if (!s || s.mode !== 'live' || !['live', 'disputed'].includes(s.status)) continue;
+      const r = sess.roomId ? rooms.get(sess.roomId) : null;
+      const host = q.userById.get(s.host);
+      const guest = q.userById.get(s.guest);
+      const hostClub = s.host_club ? JSON.parse(s.host_club) : null;
+      const guestClub = s.guest_club ? JSON.parse(s.guest_club) : null;
+      out.push({
+        scrimId: s.id,
+        roomId: r?.id || null,
+        code: r?.code || `S${s.id}`,
+        name: r?.name || `${hostClub?.name || host?.nick || 'Host'} vs ${guestClub?.name || guest?.nick || 'Guest'}`,
+        hostId: s.host,
+        guestId: s.guest,
+        hostHandle: host ? handleOf(host) : '',
+        guestHandle: s.guest === s.host ? `${guestClub?.name || 'Bots'} (bots)` : (guest ? handleOf(guest) : ''),
+        hostClubName: hostClub?.name || '',
+        guestClubName: guestClub?.name || '',
+        vsBots: s.guest === s.host,
+        state: sess.state,
+        game: sess.game,
+        bestOf: sess.bestOf,
+        hostWins: sess.hostWins,
+        guestWins: sess.guestWins,
+        spectatorCount: sess.spectators?.size || 0,
+        hasPassword: !!r?.password,
+        participantIds: [...sess.participants.keys()],
+      });
+    }
+    return out.sort((a, b) => b.scrimId - a.scrimId);
+  }
+
+  function broadcastLiveList() {
+    const list = listLiveMatches();
+    for (const u of q.allUsers.all()) if (isOnline(u.id)) push(u.id, 'liveMatches', list);
+  }
+
   function listRooms() {
     return [...rooms.values()]
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map((r) => ({
-        id: r.id,
-        code: r.code,
-        name: r.name,
-        ownerId: r.ownerId,
-        ownerHandle: r.members.get(r.ownerId)?.handle || '',
-        hasPassword: !!r.password,
-        mode: r.mode,
-        bestOf: r.bestOf,
-        maxPlayers: r.maxPlayers,
-        memberCount: r.members.size,
-        status: r.activeScrimId ? (sessions.get(r.activeScrimId)?.state || 'IN_GAME') : r.status,
-      }));
+      .map((r) => {
+        const sess = r.activeScrimId ? sessions.get(r.activeScrimId) : null;
+        const canSpectate = !!(r.activeScrimId && r.mode === 'live' && sess && !TERMINAL_STATES.has(sess.state));
+        return {
+          id: r.id,
+          code: r.code,
+          name: r.name,
+          ownerId: r.ownerId,
+          ownerHandle: r.members.get(r.ownerId)?.handle || '',
+          hasPassword: !!r.password,
+          mode: r.mode,
+          bestOf: r.bestOf,
+          maxPlayers: r.maxPlayers,
+          memberCount: r.members.size,
+          activeScrimId: r.activeScrimId || null,
+          canSpectate,
+          spectatorCount: sess?.spectators?.size || 0,
+          status: r.activeScrimId ? (sess?.state || 'IN_GAME') : r.status,
+        };
+      });
   }
 
   function leaveRoomInternal(uid) {
@@ -595,6 +678,11 @@ function createMatchManager(deps) {
         p.disconnectedAt = now();
         p.updatedAt = now();
         broadcastSession(sess);
+      }
+      if (sess.spectators?.delete(uid)) {
+        broadcastSpectators(sess);
+        broadcastRoomList();
+        broadcastLiveList();
       }
     }
     const rid = userRoom.get(uid);
@@ -788,16 +876,107 @@ function createMatchManager(deps) {
       for (const uid of scrimUsers(updatedScrim)) push(uid, 'scrim', deps.scrimView(updatedScrim, uid));
       broadcastRoom(r);
       broadcastRoomList();
+      broadcastLiveList();
       return { room: roomView(r), match: sessionView(sess), scrimId };
+    },
+    'room.spectate': (u, { roomId, code, scrimId, password, rlName } = {}) => {
+      let targetScrimId = scrimId != null ? Number(scrimId) : null;
+      let targetRoom = null;
+      if (roomId != null) {
+        targetRoom = rooms.get(Number(roomId));
+        if (!targetRoom) throw new ApiError('not_found', 'Sala não encontrada.');
+      } else if (typeof code === 'string' && code.trim()) {
+        const cleanCode = code.trim().toUpperCase();
+        targetRoom = [...rooms.values()].find((x) => x.code === cleanCode) || null;
+        if (!targetRoom && /^S(\d+)$/.test(cleanCode)) {
+          targetScrimId = Number(cleanCode.slice(1));
+        } else if (!targetRoom) {
+          throw new ApiError('not_found', 'Sala ou partida não encontrada para este código.');
+        }
+      }
+      if (targetRoom) {
+        if (targetRoom.password && !targetRoom.members.has(u.id) && targetRoom.password !== String(password || '')) {
+          throw new ApiError('bad_password', 'Senha da sala incorreta.');
+        }
+        if (!targetRoom.activeScrimId) throw new ApiError('bad_state', 'Essa sala ainda não iniciou uma partida ao vivo.');
+        targetScrimId = targetRoom.activeScrimId;
+      }
+      if (!targetScrimId) throw new ApiError('not_found', 'Informe a sala, código ou partida para assistir.');
+      const s = q.scrim.get(targetScrimId);
+      if (!s || s.mode !== 'live' || !['live', 'disputed'].includes(s.status)) {
+        throw new ApiError('bad_state', 'Esta partida não está ao vivo no momento.');
+      }
+      const sess = ensureSession(s);
+      if (sess.participants.has(u.id)) {
+        throw new ApiError('is_participant', 'Você já participa desta partida! Use "Entrar novamente na partida".');
+      }
+      // Remove user from any other spectate session first
+      for (const other of sessions.values()) {
+        if (other.scrimId !== s.id && other.spectators?.delete(u.id)) {
+          broadcastSpectators(other);
+        }
+      }
+      const cleanRl = typeof rlName === 'string' ? rlName.trim().slice(0, 32) : '';
+      const prof = profileView(u.id);
+      const resolvedRl = cleanRl || prof?.rlName || '';
+      if (cleanRl && prof?.rlName !== cleanRl) {
+        const raw = q.profileOf.get(u.id) || {};
+        q.upsertProfile.run(u.id, { ...raw, rlName: cleanRl }, now());
+      }
+      sess.spectators.set(u.id, {
+        userId: u.id,
+        nick: u.nick,
+        tag: u.tag,
+        handle: handleOf(u),
+        rlName: resolvedRl,
+        joinedAt: now(),
+      });
+      broadcastSpectators(sess);
+      broadcastRoomList();
+      broadcastLiveList();
+      return {
+        scrim: deps.scrimView(s, u.id, { spectator: true }),
+        hostAddrs: [...sess.hostAddrs],
+        game: sess.game,
+        matchState: sessionView(sess),
+      };
+    },
+    'room.unspectate': (u, { scrimId } = {}) => {
+      for (const sess of sessions.values()) {
+        if (scrimId != null && sess.scrimId !== Number(scrimId)) continue;
+        if (sess.spectators?.delete(u.id)) {
+          broadcastSpectators(sess);
+        }
+      }
+      broadcastRoomList();
+      broadcastLiveList();
+      return { ok: true };
     },
 
     // --- Authoritative Match State Commands ---
+    'match.liveList': () => listLiveMatches(),
+    'match.joinInfo': (u, { scrimId } = {}) => {
+      const s = q.scrim.get(Number(scrimId));
+      if (!s || s.mode !== 'live' || !['live', 'disputed'].includes(s.status)) {
+        throw new ApiError('bad_state', 'Partida não está ao vivo.');
+      }
+      const sess = ensureSession(s);
+      if (!sess.participants.has(u.id) && !sess.spectators.has(u.id)) {
+        throw new ApiError('forbidden', 'Sem acesso a esta partida.');
+      }
+      return {
+        scrim: deps.scrimView(s, u.id, { spectator: sess.spectators.has(u.id) }),
+        hostAddrs: [...sess.hostAddrs],
+        game: sess.game,
+        matchState: sessionView(sess),
+      };
+    },
     'match.state': (u, { scrimId } = {}) => {
       const s = q.scrim.get(Number(scrimId));
       if (!s) throw new ApiError('not_found', 'Partida não encontrada.');
       const sess = sessions.get(s.id);
       if (!sess) return null;
-      if (!sess.participants.has(u.id)) throw new ApiError('forbidden', 'Sem acesso a esta partida.');
+      if (!sess.participants.has(u.id) && !sess.spectators?.has(u.id)) throw new ApiError('forbidden', 'Sem acesso a esta partida.');
       return sessionView(sess);
     },
     'match.ready': (u, args = {}) => updateParticipant(args.scrimId, u.id, {
@@ -843,6 +1022,10 @@ function createMatchManager(deps) {
     closeSession,
     sessionView,
     updateParticipant,
+    isSpectator,
+    spectatorsOf,
+    listLiveMatches,
+    broadcastLiveList,
     onUserOnline,
     onUserOffline,
     sweep,

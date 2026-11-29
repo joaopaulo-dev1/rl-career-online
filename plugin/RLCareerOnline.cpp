@@ -1,20 +1,23 @@
-// RL Career Online v2.0 — High-Performance BakkesMod Online Plugin
+// RL Career Online v2.1 — High-Performance BakkesMod Online Plugin
 //
-// Reconstructed architecture:
+// Architecture:
 //   - ZERO disk I/O on Rocket League's main game thread: all cmd.json reads, state.json
 //     writes, and binds.cfg reads run on a dedicated background I/O thread.
 //   - Sub-millisecond loopback UDP IPC (127.0.0.1:<ipcPort>) pushes state immediately
-//     to the Electron Hub whenever game state changes, eliminating 250ms polling stutter.
+//     to the Electron Hub whenever game state changes, eliminating polling stutter.
 //   - Event-driven UE3 lifecycle hooks (InitGame, EventMatchEnded, EventTeamChanged)
-//     for reliable match generation tracking (immune to UE3 heap address reuse) and
-//     instantaneous seating without waiting for slow timers.
-//   - Safe stand-in bot removal & staged kickoff reset (waits for UE3 car replication
-//     to settle before resetting clock/countdown, preventing match-transition crashes).
-//   - Clean disconnect command between consecutive matches so NetDriver tears down
-//     gracefully before the host opens the next arena.
-//   - Real UE3 ping telemetry (pri.GetExactPing()) for every participant.
-//   - Server-synchronized player nicknames & offline Career Tags rendered cleanly
-//     over remote cars via CanvasWrapper (RegisterDrawable) with frustum culling.
+//     for reliable match generation tracking and instantaneous seating.
+//   - Safe stand-in bot removal & staged kickoff reset (prevents match-transition crashes).
+//   - Clean disconnect command between consecutive matches & at end of series so Rocket
+//     League returns cleanly to the main lobby WITHOUT ever closing/restarting the game.
+//   - Seamless mid-match rejoin support (player leaves to change car preset and rejoins
+//     into the live match without resetting kickoff or cancelling the host's match).
+//   - Full Spectator ("Assistir partida" / Spec) support: host enforces ServerSpectate()
+//     for registered spectators (never pulling them into a team), and spectator clients
+//     enforce pc.Spectate().
+//   - NO intrusive floating text over cars during gameplay — player & bot career tags
+//     appear cleanly under names on the TAB scoreboard via rlcareermode's titles.txt
+//     (with rlcareer_titles ensured ON).
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -30,11 +33,9 @@
 #include "bakkesmod/plugin/pluginwindow.h"
 #include "bakkesmod/wrappers/cvarmanagerwrapper.h"
 #include "bakkesmod/wrappers/GameWrapper.h"
-#include "bakkesmod/wrappers/canvaswrapper.h"
 #include "bakkesmod/wrappers/GameEvent/ServerWrapper.h"
 #include "bakkesmod/wrappers/GameObject/PriWrapper.h"
 #include "bakkesmod/wrappers/GameObject/CarWrapper.h"
-#include "bakkesmod/wrappers/GameObject/CameraWrapper.h"
 #include "bakkesmod/wrappers/AIControllerWrapper.h"
 #include "bakkesmod/wrappers/PlayerControllerWrapper.h"
 #include "bakkesmod/wrappers/Engine/UnrealStringWrapper.h"
@@ -74,6 +75,7 @@ const int TACTIC_COUNT = 7;
 const int BALANCED = 3;
 
 const char* const MAP_CVAR = "rlcareer_map";
+const char* const TITLES_CVAR = "rlcareer_titles";
 const char* const ASK_MENU = "rlcareeronline_ask";
 
 struct KeyPressParams {
@@ -81,12 +83,6 @@ struct KeyPressParams {
   int KeyIndex;
   int KeyNumber;
   unsigned char EventType;
-};
-
-struct RosterIdentity {
-  std::string nick;
-  std::string title;
-  int team = -1;
 };
 
 long long nowMs() {
@@ -152,34 +148,15 @@ std::string escaped(const std::string& in) {
   return out;
 }
 
-// Parses compact roster string: "rlName=DisplayNick~CareerTag~0|rlName2=Nick2~Tag2~1"
-std::map<std::string, RosterIdentity> parseRoster(const std::string& raw) {
-  std::map<std::string, RosterIdentity> out;
-  if (raw.empty()) return out;
-  std::istringstream ss(raw);
-  std::string item;
-  while (std::getline(ss, item, '|')) {
-    const auto eq = item.find('=');
-    if (eq == std::string::npos || eq == 0) continue;
-    const std::string key = toLowerCopy(item.substr(0, eq));
-    const std::string rest = item.substr(eq + 1);
-    const auto t1 = rest.find('~');
-    RosterIdentity id;
-    if (t1 == std::string::npos) {
-      id.nick = rest;
-    } else {
-      id.nick = rest.substr(0, t1);
-      const auto t2 = rest.find('~', t1 + 1);
-      if (t2 == std::string::npos) {
-        id.title = rest.substr(t1 + 1);
-      } else {
-        id.title = rest.substr(t1 + 1, t2 - t1 - 1);
-        try { id.team = std::stoi(rest.substr(t2 + 1)); } catch (...) { id.team = -1; }
-      }
-    }
-    if (!key.empty()) out[key] = std::move(id);
+bool listContains(const std::string& pipeList, const std::string& name) {
+  if (pipeList.empty() || name.empty()) return false;
+  const std::string needle = toLowerCopy(name);
+  std::istringstream in(pipeList);
+  std::string n;
+  while (std::getline(in, n, '|')) {
+    if (!n.empty() && toLowerCopy(n) == needle) return true;
   }
-  return out;
+  return false;
 }
 
 }  // namespace
@@ -215,6 +192,7 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
           tactic_ = BALANCED;
           reloadBindsReq_.store(true);
           dirtyState_ = true;
+          ensureTabTitlesOn();
         });
 
     gameWrapper->HookEvent("Function TAGame.GameEvent_Soccar_TA.EventMatchEnded",
@@ -235,18 +213,13 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
           try { onKey(params); } catch (...) {}
         });
 
-    // Synchronized in-game identity & career tags overlay (zero disk I/O, frustum-culled)
-    gameWrapper->RegisterDrawable([this](CanvasWrapper canvas) {
-      try { drawIdentities(canvas); } catch (...) {}
-    });
-
     // Start dedicated background I/O thread so the game thread NEVER touches disk.
     reloadBindsReq_.store(true);
     ioThread_ = std::thread([this]() { ioLoop(); });
 
     schedule(TICK_FAST_S);
     pollKeys();
-    cvarManager->log("RL Career Online v2.0: loaded (async I/O + UDP IPC + identity sync)");
+    cvarManager->log("RL Career Online v2.1: loaded (async I/O + UDP IPC + TAB titles + spectator)");
   }
 
   void onUnload() override {
@@ -254,7 +227,6 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
     ioCv_.notify_all();
     if (ioThread_.joinable()) ioThread_.join();
 
-    gameWrapper->UnregisterDrawables();
     gameWrapper->UnhookEvent("Function TAGame.GameEvent_Soccar_TA.InitGame");
     gameWrapper->UnhookEvent("Function TAGame.GameEvent_Soccar_TA.EventMatchEnded");
     gameWrapper->UnhookEvent("Function TAGame.PRI_TA.EventTeamChanged");
@@ -293,7 +265,7 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
       ImGui::SameLine();
       if (ImGui::Button("Nao", wide)) { askMini_ = true; askPanel_ = false; }
       ImGui::Spacing();
-      ImGui::TextDisabled("Nao: troque o preset e entre depois pelo botao no canto da tela.");
+      ImGui::TextDisabled("Nao: troque o preset e entre depois pelo botao no canto da tela ou em Salas & Fila.");
       ImGui::End();
       return;
     }
@@ -321,27 +293,34 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
  private:
   struct Cmd {
     long long seq = 0;
-    std::string role = "off";
+    std::string role = "off"; // "off" | "host" | "guest" | "spectator"
     std::string match;
     long long clear = 0;
     long long disconnect = 0;
+    long long titlesSeq = 0;
     bool kickoff = false;
     bool fill = false;
     std::string blue;
+    std::string spectators;
     long long humans = 1;
     int side = ORANGE;
     std::string map;
     long long ask = 0;
     std::string askText;
     int ipcPort = 0;
-    bool showTags = true;
-    std::string rosterRaw;
   };
 
   void choose(const char* choice) {
     answerSeq_ = askSeq_;
     answer_ = choice;
     dirtyState_ = true;
+  }
+
+  void ensureTabTitlesOn() {
+    CVarWrapper cv = cvarManager->getCvar(TITLES_CVAR);
+    if (!cv.IsNull() && !cv.getBoolValue()) {
+      cv.setValue(1);
+    }
   }
 
   void syncAskWindow() {
@@ -376,13 +355,11 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
   }
 
   int sideOf(const std::string& name) const {
-    const std::string needle = toLowerCopy(name);
-    std::istringstream in(cmd_.blue);
-    std::string n;
-    while (std::getline(in, n, '|')) {
-      if (!n.empty() && toLowerCopy(n) == needle) return BLUE;
-    }
-    return ORANGE;
+    return listContains(cmd_.blue, name) ? BLUE : ORANGE;
+  }
+
+  bool isSpectatorName(const std::string& name) const {
+    return listContains(cmd_.spectators, name);
   }
 
   // ---- Background I/O Worker (ZERO disk I/O on game thread!) ----
@@ -411,18 +388,18 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
             c.match = jsonString(s, "match");
             c.clear = jsonNumber(s, "clear");
             c.disconnect = jsonNumber(s, "disconnect");
+            c.titlesSeq = jsonNumber(s, "titlesSeq");
             c.kickoff = jsonTrue(s, "kickoff");
             c.fill = jsonTrue(s, "fill");
             c.blue = jsonString(s, "blue");
+            c.spectators = jsonString(s, "spectators");
             c.humans = std::max(0LL, jsonNumber(s, "humans"));
             c.side = jsonString(s, "side") == "blue" ? BLUE : ORANGE;
             c.map = jsonString(s, "map");
             c.ask = std::max(0LL, jsonNumber(s, "ask"));
             c.askText = jsonString(s, "askText").substr(0, 80);
             c.ipcPort = (int)std::max(0LL, std::min(65535LL, jsonNumber(s, "ipcPort")));
-            c.showTags = !s.empty() && s.find("\"showTags\":false") == std::string::npos;
-            c.rosterRaw = jsonString(s, "roster");
-            if (c.role != "host" && c.role != "guest") c.role = "off";
+            if (c.role != "host" && c.role != "guest" && c.role != "spectator") c.role = "off";
             {
               std::lock_guard<std::mutex> lock(cmdMu_);
               pendingCmd_ = std::move(c);
@@ -478,7 +455,6 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
       }
 
       if (!outPayload.empty()) {
-        // Sub-millisecond UDP loopback delivery to Hub
         if (udpSock_ != INVALID_SOCKET && outPort > 1024 && outPort < 65535) {
           sockaddr_in dst{};
           dst.sin_family = AF_INET;
@@ -486,7 +462,6 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
           dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
           sendto(udpSock_, outPayload.data(), (int)outPayload.size(), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
         }
-        // Disk state.json written ONLY on meaningful state change OR 1Hz heartbeat (85% less Defender/NTFS load)
         const long long t = nowMs();
         if (outKey != lastWrittenBody || t - lastDiskWriteMs >= 1000) {
           const fs::path tmp = dir_ / "state.json.tmp";
@@ -519,19 +494,20 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
       matchEnded_ = false;
       reloadBindsReq_.store(true);
     }
-    if (c.rosterRaw != cmd_.rosterRaw) {
-      rosterMap_ = parseRoster(c.rosterRaw);
+    if (c.titlesSeq > titlesSeq_) {
+      titlesSeq_ = c.titlesSeq;
+      ensureTabTitlesOn();
     }
     {
       std::lock_guard<std::mutex> lock(askMu_);
       if (c.ask != askSeq_) { askSeq_ = c.ask; askMini_ = false; askPanel_ = false; }
       askText_ = c.askText;
     }
-    // Clean disconnect command between matches so UE3 NetDriver exits cleanly before next arena
+    // Clean disconnect command: returns Rocket League to the main lobby WITHOUT closing the game.
     if (c.disconnect > disconnected_) {
       disconnected_ = c.disconnect;
       if (!gameWrapper->GetCurrentGameState().IsNull()) {
-        cvarManager->log("RL Career Online: clean disconnect before next match");
+        cvarManager->log("RL Career Online: clean disconnect returning to lobby");
         gameWrapper->ExecuteUnrealCommand("disconnect");
       }
     }
@@ -594,67 +570,6 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
     cvarManager->log(std::string("RL Career Online: guest tactic ") + TACTICS[tactic_]);
   }
 
-  // ---- Synchronized Nickname & Career Tag Rendering over Remote Cars ----
-  void drawIdentities(CanvasWrapper& canvas) {
-    if (!alive_.load() || cmd_.role == "off" || !cmd_.showTags || rosterMap_.empty()) return;
-    ServerWrapper game = gameWrapper->GetCurrentGameState();
-    if (game.IsNull()) return;
-    CameraWrapper cam = gameWrapper->GetCamera();
-    if (cam.IsNull()) return;
-
-    const Vector camLoc = cam.GetLocation();
-    const Vector camFwd = RotatorToVector(cam.GetRotation());
-    const Vector2 screen = canvas.GetSize();
-
-    ArrayWrapper<PriWrapper> pris = game.GetPRIs();
-    for (int i = 0; i < pris.Count(); i++) {
-      PriWrapper pri = pris.Get(i);
-      if (pri.IsNull() || pri.IsLocalPlayerPRI() || pri.IsSpectator()) continue;
-      CarWrapper car = pri.GetCar();
-      if (car.IsNull()) continue;
-
-      const std::string rlName = pri.GetPlayerName().ToString();
-      const auto it = rosterMap_.find(toLowerCopy(rlName));
-      if (it == rosterMap_.end()) continue;
-      const RosterIdentity& id = it->second;
-      if (id.nick.empty() && id.title.empty()) continue;
-
-      const Vector carLoc = car.GetLocation();
-      const Vector toCar = carLoc - camLoc;
-      const float distSq = toCar.X * toCar.X + toCar.Y * toCar.Y + toCar.Z * toCar.Z;
-      if (distSq > 9000.0f * 9000.0f) continue; // skip far-away cars
-      const float dot = toCar.X * camFwd.X + toCar.Y * camFwd.Y + toCar.Z * camFwd.Z;
-      if (dot <= 10.0f) continue; // behind camera
-
-      Vector labelPos = carLoc;
-      labelPos.Z += 120.0f;
-      const Vector2F proj = canvas.ProjectF(labelPos);
-      if (proj.X < 0 || proj.X > (float)screen.X || proj.Y < 0 || proj.Y > (float)screen.Y) continue;
-
-      const int teamNum = (int)pri.GetTeamNum();
-      const float scale = distSq < 2500.0f * 2500.0f ? 1.15f : 0.95f;
-
-      // Render synchronized nickname (when distinct or human player)
-      float y = proj.Y - 34.0f;
-      if (!id.nick.empty() && toLowerCopy(id.nick) != toLowerCopy(rlName)) {
-        const Vector2F sz = canvas.GetStringSize(id.nick, scale, scale);
-        canvas.SetPosition(Vector2F{proj.X - sz.X * 0.5f, y});
-        if (teamNum == BLUE) canvas.SetColor(LinearColor{110.0f, 195.0f, 255.0f, 240.0f});
-        else canvas.SetColor(LinearColor{255.0f, 175.0f, 95.0f, 240.0f});
-        canvas.DrawString(id.nick, scale, scale, true);
-        y += sz.Y + 2.0f;
-      }
-      // Render synchronized offline Career Tag/Title underneath
-      if (!id.title.empty()) {
-        const float tScale = scale * 0.85f;
-        const Vector2F tsz = canvas.GetStringSize(id.title, tScale, tScale);
-        canvas.SetPosition(Vector2F{proj.X - tsz.X * 0.5f, y});
-        canvas.SetColor(LinearColor{245.0f, 206.0f, 98.0f, 245.0f}); // RLCS Gold
-        canvas.DrawString(id.title, tScale, tScale, true);
-      }
-    }
-  }
-
   // ---- Main Game Thread Tick (Adaptive 10Hz Handshake -> 2Hz In-Game) ----
   void schedule(float delay) {
     gameWrapper->SetTimeout([this](GameWrapper*) {
@@ -679,6 +594,7 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
         gen_++;
         matchEnded_ = false;
         kickoffSettle_ = 0;
+        ensureTabTitlesOn();
       }
     }
     ServerWrapper asServer = gameWrapper->GetGameEventAsServer();
@@ -697,6 +613,7 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
     if (inGame && cmd_.role != "off") {
       if (cmd_.role == "host" && server) settledInMatch = host(asServer, body);
       if (cmd_.role == "guest" && !server) settledInMatch = guest(game, body);
+      if (cmd_.role == "spectator" && !server) settledInMatch = spectator(game, body);
       players(game, body);
     }
 
@@ -723,7 +640,6 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
     ioCv_.notify_one();
     dirtyState_ = false;
 
-    // Adaptive cadence: 10Hz while preparing/seating, 2Hz once match is live (saves CPU/FPS).
     return (settledInMatch && cmd_.role != "off") ? TICK_PLAY_S : TICK_FAST_S;
   }
 
@@ -745,7 +661,6 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
           removed++;
         }
       }
-      // Clean up any lingering bot PRIs that had no AI controller attached.
       ArrayWrapper<PriWrapper> pris = server.GetPRIs();
       for (int i = pris.Count() - 1; i >= 0; i--) {
         PriWrapper pri = pris.Get(i);
@@ -757,20 +672,34 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
       cvarManager->log("RL Career Online: cleanly removed " + std::to_string(removed) + " stand-in bot(s)");
     }
 
-    // Seat every remote human player immediately on their club's side.
+    // Seat every remote human player on their club's side, and keep registered spectators in Spec!
     long long inPlace = 0;
     ArrayWrapper<PriWrapper> pris = server.GetPRIs();
     for (int i = 0; i < pris.Count(); i++) {
       PriWrapper pri = pris.Get(i);
       if (pri.IsNull() || pri.GetbBot() || pri.IsLocalPlayerPRI()) continue;
       const std::string name = pri.GetPlayerName().ToString();
+
+      // Spectator enforcement: never pull spectators onto a team or count them in inPlace!
+      if (isSpectatorName(name)) {
+        if (!pri.IsSpectator()) {
+          long long& last = lastSeat_[name];
+          if (nowMs() - last >= 450) {
+            last = nowMs();
+            pri.ServerSpectate();
+            cvarManager->log("RL Career Online: kept spectator " + name + " in spec");
+          }
+        }
+        continue;
+      }
+
       const int side = sideOf(name);
       if (pri.GetTeamNum() == side && !pri.IsSpectator()) {
         if (!pri.GetCar().IsNull()) inPlace++;
         continue;
       }
       long long& last = lastSeat_[name];
-      if (nowMs() - last < 450) continue; // fast 450ms retry (down from 1000ms)
+      if (nowMs() - last < 450) continue;
       last = nowMs();
       pri.ServerChangeTeam(side);
       cvarManager->log("RL Career Online: put " + name + (side == BLUE ? " on blue" : " on orange"));
@@ -780,7 +709,7 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
     if (seated) kickoffSettle_++;
     else kickoffSettle_ = 0;
 
-    // Safe staged kickoff reset: wait KICKOFF_SETTLE_TICKS so UE3 finishes remote car replication.
+    // Safe staged kickoff reset (only once per match id so mid-match rejoins never reset score/clock!).
     if (seated && kickoffSettle_ >= KICKOFF_SETTLE_TICKS && cmd_.kickoff && kickoffDone_ != cmd_.match) {
       PlayerControllerWrapper pc = server.GetLocalPrimaryPlayer();
       if (!pc.IsNull()) {
@@ -824,6 +753,27 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
     return team == cmd_.side && car;
   }
 
+  bool spectator(ServerWrapper game, std::ostringstream& st) {
+    PlayerControllerWrapper pc = game.GetLocalPrimaryPlayer();
+    bool isSpec = false;
+    int myPing = 0;
+    if (!pc.IsNull()) {
+      PriWrapper pri = pc.GetPRI();
+      if (!pri.IsNull()) {
+        myPing = (int)std::round(pri.GetExactPing() * 1000.0f);
+        if (myPing <= 0) myPing = (int)pri.GetPing() * 4;
+        isSpec = pri.IsSpectator();
+      }
+      if (!isSpec && nowMs() - lastAsk_ > 450) {
+        lastAsk_ = nowMs();
+        pc.Spectate();
+      }
+    }
+    st << ",\"isSpectator\":" << (isSpec ? "true" : "false")
+       << ",\"myPing\":" << myPing;
+    return isSpec;
+  }
+
   void players(ServerWrapper game, std::ostringstream& st) {
     st << ",\"players\":[";
     ArrayWrapper<PriWrapper> pris = game.GetPRIs();
@@ -839,6 +789,7 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
          << ",\"bot\":" << (pri.GetbBot() ? "true" : "false")
          << ",\"local\":" << (pri.IsLocalPlayerPRI() ? "true" : "false")
          << ",\"car\":" << (pri.GetCar().IsNull() ? "false" : "true")
+         << ",\"spectator\":" << (pri.IsSpectator() ? "true" : "false")
          << ",\"ping\":" << pingMs << "}";
       first = false;
     }
@@ -862,13 +813,13 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
   Cmd pendingCmd_;
   bool hasPendingCmd_ = false;
   Cmd cmd_;
-  std::map<std::string, RosterIdentity> rosterMap_;
 
   SOCKET udpSock_ = INVALID_SOCKET;
   bool wsaOk_ = false;
 
   long long cleared_ = 0;
   long long disconnected_ = 0;
+  long long titlesSeq_ = 0;
   std::string kickoffDone_;
   int kickoffSettle_ = 0;
   std::map<std::string, long long> lastSeat_;
@@ -900,4 +851,4 @@ class RLCareerOnline : public BakkesMod::Plugin::BakkesModPlugin, public BakkesM
   long long lastMenuCmd_ = 0;
 };
 
-BAKKESMOD_PLUGIN(RLCareerOnline, "RL Career Online", "2.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(RLCareerOnline, "RL Career Online", "2.1", PLUGINTYPE_FREEPLAY)

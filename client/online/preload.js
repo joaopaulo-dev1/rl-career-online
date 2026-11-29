@@ -24,14 +24,15 @@ function start() {
   const getCareer = () => call('career.get').then((c) => { st.careerOld = false; return c; },
     (e) => { st.careerOld = e?.code === 'unknown'; return null; });
   const getRooms = () => call('room.list').catch(() => []);
+  const getLiveMatches = () => call('match.liveList').catch(() => []);
   const getCurrentRoom = () => call('room.current').catch(() => null);
 
   const st = {
     loggedIn: false, nick: '', user: null, profile: null, connected: false, reconnecting: false, error: null,
-    serverMode: 'room', live: null, run: null,
+    serverMode: 'room', live: null, run: null, spectate: null,
     net: { pingMs: null, jitterMs: 0, lossPct: 0, relayRttMs: null, inGamePingMs: null, transport: 'none', serverMode: 'room' },
     room: { at: null, up: false, error: null, port: 0, addrs: [], recent: [] },
-    activeRoom: null, roomList: [], matchmaking: { queued: false, size: 0 },
+    activeRoom: null, roomList: [], liveMatches: [], matchmaking: { queued: false, size: 0 },
     rmForm: { name: '', password: '', mode: 'live', bestOf: '3', maxPlayers: '6', code: '' },
     mmForm: { mode: 'live', bestOf: '3' },
     friends: [], club: null, scrims: [], saves: null,
@@ -58,6 +59,8 @@ function start() {
     st.career = undefined;
     st.activeRoom = null;
     st.roomList = [];
+    st.liveMatches = [];
+    st.spectate = null;
     st.matchmaking = { queued: false, size: 0 };
     st.draft = null;
     st.inviteFor = null;
@@ -282,8 +285,8 @@ function start() {
   // ---------- data ----------
   async function refreshAll() {
     if (!st.connected) return;
-    const [me, scrims, friends, career, roomList, curRoom] = await Promise.all([
-      call('me'), call('scrim.list'), call('friends.list'), getCareer(), getRooms(), getCurrentRoom(),
+    const [me, scrims, friends, career, roomList, curRoom, liveMatches] = await Promise.all([
+      call('me'), call('scrim.list'), call('friends.list'), getCareer(), getRooms(), getCurrentRoom(), getLiveMatches(),
     ]);
     st.career = career;
     st.club = me.club;
@@ -292,6 +295,7 @@ function start() {
     st.scrims = scrims;
     st.friends = friends;
     st.roomList = Array.isArray(roomList) ? roomList : [];
+    st.liveMatches = Array.isArray(liveMatches) ? liveMatches : [];
     st.activeRoom = curRoom || me.room || null;
     render();
   }
@@ -317,6 +321,10 @@ function start() {
       st.activeRoom = data;
     } else if (type === 'rooms') {
       st.roomList = Array.isArray(data) ? data : [];
+    } else if (type === 'liveMatches') {
+      st.liveMatches = Array.isArray(data) ? data : [];
+    } else if (type === 'spectate') {
+      st.spectate = data;
     } else if (type === 'matchmaking') {
       st.matchmaking = { queued: false, size: 0 };
       if (data?.room) {
@@ -480,11 +488,45 @@ function start() {
   }
 
   // ----- Centralized Rooms & Matchmaking Lobby -----
+  function rejoinBannerHtml() {
+    const myLive = st.scrims.find((s) => s.mode === 'live' && ['live', 'disputed'].includes(s.status));
+    if (!myLive) return '';
+    const r = st.run?.scrimId === myLive.id ? st.run : null;
+    const canRejoin = !r?.active || r.canRejoin || r.asking;
+    if (!canRejoin) return '';
+    const msg = r?.canRejoin
+      ? 'Você saiu da partida para trocar preset. Quando terminar na garagem, clique abaixo para voltar direto sem reiniciar o jogo.'
+      : r?.asking
+        ? 'A partida está esperando você confirmar a entrada (aproveite para trocar preset e clique quando estiver pronto).'
+        : 'Você tem uma partida ao vivo em andamento. Clique abaixo para reconectar direto.';
+    return `<section class="doc-section rlo-ask">
+      <h2 class="doc-section-title">Partida em andamento · ${esc(myLive.hostClub?.name || 'Azul')} x ${esc(myLive.guestClub?.name || 'Laranja')}</h2>
+      <p class="doc-intro">${esc(msg)}</p>
+      <div class="doc-actions">
+        <button class="btn primary" data-act="live-rejoin" data-id="${myLive.id}"${isBusy('live-rejoin') ? ' disabled' : ''}>Entrar novamente na partida</button>
+        <button class="btn ghost" data-act="view" data-view="scrims">Ver detalhes da scrim</button>
+      </div>
+    </section>`;
+  }
+
+  function spectateBannerHtml() {
+    const sp = st.spectate;
+    if (!sp?.active) return '';
+    return `<section class="doc-section rlo-ask">
+      <h2 class="doc-section-title">Modo Espectador (Spec) · ${esc(sp.hostName || 'Azul')} x ${esc(sp.guestName || 'Laranja')}</h2>
+      <p class="doc-intro">${esc(sp.msg || 'Assistindo partida em modo Espectador…')}</p>
+      <div class="doc-actions">
+        <button class="btn ghost" data-act="spectate-stop"${isBusy('spectate') ? ' disabled' : ''}>Sair do Spec</button>
+      </div>
+    </section>`;
+  }
+
   function roomsHtml() {
     const r = st.activeRoom;
     const mm = st.matchmaking || { queued: false, size: 0 };
     const mf = st.mmForm;
     const rf = st.rmForm;
+    const banners = `${rejoinBannerHtml()}${spectateBannerHtml()}`;
     const mmCard = `<section class="doc-section"><h2 class="doc-section-title">Matchmaking Rápido</h2>
       <p class="doc-intro">Entre na fila para encontrar um adversário automaticamente no servidor conectado.</p>
       <div class="rlo-idrow">
@@ -502,6 +544,8 @@ function start() {
         LOBBY: 'No Lobby', PREPARING: 'Preparando jogadores e bots…', COUNTDOWN: 'Contagem regressiva',
         IN_GAME: 'Em jogo', MATCH_END: 'Fim do jogo', NEXT_MATCH: 'Próximo jogo', FINISHED: 'Finalizada',
       }[r.status] || r.status;
+      const myScrim = r.activeScrimId ? st.scrims.find((s) => s.id === r.activeScrimId) : null;
+      const canSpecRoom = !!(r.activeScrimId && r.mode === 'live' && !myScrim && !['FINISHED', 'CANCELLED', 'FAILED'].includes(r.status));
       const memberRow = (m) => `<div class="offer-row">
         <span class="rlo-status ${m.online ? 'on' : ''}"></span>
         <div class="offer-text">
@@ -511,6 +555,7 @@ function start() {
         <div class="offer-act"><span class="scout-tag">${m.ready ? 'Pronto' : 'Aguardando'}</span></div>
       </div>`;
       return `<div class="rlo-pane">
+        ${banners}
         <section class="doc-section">
           <h2 class="doc-section-title">Lobby: ${esc(r.name)} <span class="scout-tag">Código ${esc(r.code)}</span> <span class="scout-tag">${esc(stateLabel)}</span></h2>
           <p class="doc-intro">Modo: <b>${r.mode === 'sim' ? 'Simulada' : 'Ao vivo'}</b> · Série: <b>MD${r.bestOf}</b> · Jogadores: <b>${r.memberCount}/${r.maxPlayers}</b>
@@ -520,6 +565,7 @@ function start() {
             <button class="btn ${me?.team === 'orange' ? 'primary' : 'ghost'} rlo-sm" data-act="room-team" data-v="orange">Time Laranja</button>
             <button class="btn ${me?.ready ? 'primary' : ''}" data-act="room-ready">${me?.ready ? '✓ Pronto' : 'Marcar Pronto'}</button>
             ${isOwner ? `<button class="btn primary" data-act="room-start"${r.memberCount < 2 || r.activeScrimId || isBusy('room-start') ? ' disabled' : ''}>Iniciar Partida</button>` : ''}
+            ${canSpecRoom ? `<button class="btn primary" data-act="room-spectate-id" data-id="${r.id}"${isBusy('spectate') ? ' disabled' : ''}>Assistir partida (Spec)</button>` : ''}
             <button class="btn ghost" data-act="room-leave">Sair da sala</button>
             ${isOwner ? '<button class="btn ghost" data-act="room-close">Fechar sala</button>' : ''}
           </div>
@@ -530,7 +576,10 @@ function start() {
     }
 
     const list = st.roomList || [];
+    const lives = st.liveMatches || [];
+    const myId = st.user?.id;
     return `<div class="rlo-pane">
+      ${banners}
       ${mmCard}
       <section class="doc-section"><h2 class="doc-section-title">Criar Sala</h2>
         <div class="rlo-idrow">
@@ -540,17 +589,33 @@ function start() {
           <button class="btn primary" data-act="room-create"${isBusy('room-create') ? ' disabled' : ''}>Criar Sala</button>
         </div>
       </section>
-      <section class="doc-section"><h2 class="doc-section-title">Entrar por Código</h2>
+      <section class="doc-section"><h2 class="doc-section-title">Entrar ou Assistir por Código</h2>
         <div class="rlo-addrow">
-          <label class="field"><span>Código da sala</span><input data-key="rm-code" id="rlo-rm-code" value="${esc(rf.code)}" placeholder="Ex: A1B2C3" maxlength="10" /></label>
+          <label class="field"><span>Código da sala ou partida</span><input data-key="rm-code" id="rlo-rm-code" value="${esc(rf.code)}" placeholder="Ex: A1B2C3 ou S12" maxlength="12" /></label>
           <button class="btn primary" data-act="room-join-code"${isBusy('room-join') ? ' disabled' : ''}>Entrar</button>
+          <button class="btn" data-act="room-spectate-code"${isBusy('spectate') ? ' disabled' : ''}>Assistir partida (Spec)</button>
         </div>
+      </section>
+      <section class="doc-section"><h2 class="doc-section-title">Partidas ao Vivo (${lives.length}) <button class="btn ghost rlo-sm" data-act="room-refresh">Atualizar</button></h2>
+        ${lives.length ? lives.map((m) => {
+          const isMine = (m.participantIds || []).includes(myId);
+          return `<div class="offer-row">
+            <div class="offer-text"><div class="offer-name">${esc(m.hostClubName || m.hostHandle)} x ${esc(m.guestClubName || m.guestHandle)} <small>[${esc(m.code)}]</small>${m.hasPassword ? ' 🔒' : ''}</div>
+              <div class="offer-sub">Jogo ${m.game} · MD${m.bestOf} (${m.hostWins}-${m.guestWins}) · ${esc(m.state)}${m.spectatorCount ? ` · ${m.spectatorCount} assistindo` : ''}</div></div>
+            <div class="offer-act">${isMine
+              ? `<button class="btn primary rlo-sm" data-act="live-rejoin" data-id="${m.scrimId}"${isBusy('live-rejoin') ? ' disabled' : ''}>Entrar novamente</button>`
+              : `<button class="btn primary rlo-sm" data-act="scrim-spectate" data-id="${m.scrimId}"${isBusy('spectate') ? ' disabled' : ''}>Assistir partida</button>`}</div>
+          </div>`;
+        }).join('') : '<p class="doc-intro">Nenhuma partida ao vivo acontecendo agora.</p>'}
       </section>
       <section class="doc-section"><h2 class="doc-section-title">Salas Abertas (${list.length}) <button class="btn ghost rlo-sm" data-act="room-refresh">Atualizar</button></h2>
         ${list.length ? list.map((x) => `<div class="offer-row">
           <div class="offer-text"><div class="offer-name">${esc(x.name)} <small>[${esc(x.code)}]</small>${x.hasPassword ? ' 🔒' : ''}</div>
-            <div class="offer-sub">Host: ${esc(x.ownerHandle)} · MD${x.bestOf} · ${x.memberCount}/${x.maxPlayers} · ${esc(x.status)}</div></div>
-          <div class="offer-act"><button class="btn primary rlo-sm" data-act="room-join-id" data-id="${x.id}"${x.memberCount >= x.maxPlayers ? ' disabled' : ''}>Entrar</button></div>
+            <div class="offer-sub">Host: ${esc(x.ownerHandle)} · MD${x.bestOf} · ${x.memberCount}/${x.maxPlayers} · ${esc(x.status)}${x.spectatorCount ? ` · ${x.spectatorCount} spec` : ''}</div></div>
+          <div class="offer-act">
+            ${x.canSpectate ? `<button class="btn rlo-sm" data-act="room-spectate-id" data-id="${x.id}"${isBusy('spectate') ? ' disabled' : ''}>Assistir partida</button>` : ''}
+            <button class="btn primary rlo-sm" data-act="room-join-id" data-id="${x.id}"${x.memberCount >= x.maxPlayers ? ' disabled' : ''}>Entrar</button>
+          </div>
         </div>`).join('') : '<p class="doc-intro">Nenhuma sala aberta no servidor agora. Crie uma acima!</p>'}
       </section>
     </div>`;
@@ -1598,12 +1663,15 @@ function start() {
       ${mate ? '<p class="doc-intro">Você entra direto na partida do anfitrião: seu PC precisa estar na mesma rede que o dele (Radmin VPN ou LAN). O placar quem envia são os donos dos clubes.</p>' : ''}
       ${s.link && !mate && !s.vsBots ? `<p class="doc-intro">Porta <b>${Number(s.link.port)}</b> · senha <b>${esc(s.link.password)}</b>: criadas para esta scrim e já aplicadas nos dois Hubs. Não precisa digitar nada.</p>` : ''}
       ${seriesNow}<ol class="rlo-steps">${steps}</ol>
-      ${asking ? `<div class="rlo-ask"><b>Deseja entrar na partida agora?</b><span class="doc-intro">A pergunta também aparece no jogo. Respondendo Não lá, um botão "Partida online" fica no canto da tela: troque o preset do carro e clique nele para abrir ou minimizar o painel com Entrar na partida / Recusar.</span>
+      ${asking ? `<div class="rlo-ask"><b>Deseja entrar na partida agora?</b><span class="doc-intro">A pergunta também aparece no jogo. Respondendo Não lá, um botão "Partida online" fica no canto da tela: troque o preset do carro e clique nele (ou em Salas &amp; Fila) para entrar na partida.</span>
         <div class="doc-actions"><button class="btn primary" data-act="live-answer" data-v="join">Entrar na partida</button><button class="btn ghost" data-act="live-answer" data-v="decline">Recusar</button></div></div>` : ''}
+      ${running && r.canRejoin ? `<div class="rlo-ask"><b>Você saiu da partida para trocar preset</b><span class="doc-intro">A partida continua aberta. Quando terminar de trocar seu carro na garagem, clique abaixo (ou em Salas &amp; Fila) para entrar novamente sem reiniciar o jogo.</span>
+        <div class="doc-actions"><button class="btn primary" data-act="live-rejoin" data-id="${s.id}">Entrar novamente na partida</button></div></div>` : ''}
       <p class="doc-intro">${running || failed ? `<b class="${failed ? 'rlo-warn' : ''}">${esc(failed ? r.error : r.msg)}</b><br>` : ''}${theirLine}</p>
       <div class="doc-actions">
+        ${running && s.role !== 'host' && !r.canRejoin && !asking ? '<button class="btn" data-act="live-leave-preset">Trocar preset (sair temporariamente)</button>' : ''}
         ${running ? '<button class="btn ghost" data-act="live-cancel">Parar</button>'
-          : `<button class="btn primary" data-act="live-run" data-id="${s.id}">${failed ? 'Tentar de novo' : 'Abrir o jogo e a partida'}</button>`}
+          : `<button class="btn primary" data-act="live-rejoin" data-id="${s.id}">${failed ? 'Tentar de novo / Entrar novamente' : 'Abrir o jogo e a partida'}</button>`}
       </div>
       ${mate ? '' : `<div class="rlo-idrow">
         <label class="field rlo-num"><span>${bo > 1 ? 'Vitórias ' : ''}${esc(s.hostClub?.abbrev || 'Azul')}</span><input data-key="rh-${s.id}" id="rlo-rh-${s.id}" type="number" min="0" max="50" value="${s.myReport?.hostGoals ?? ''}" /></label>
@@ -1861,7 +1929,7 @@ function start() {
       case 'oh-bots-bo': st.bots.bo = String(Number(ds.v) || 3); return render();
       case 'oh-bots-start': st.bots.kind = 'team'; return act('bots-start', ds);
       case 'open-career': return openTab('career');
-      case 'view': { const order = ['home', 'rooms', 'club', 'scrims', 'account']; const back = order.indexOf(ds.view) < order.indexOf(st.view); st.view = ds.view; if (ds.view === 'rooms' && st.connected) getRooms().then((l) => { st.roomList = l; render(); }); render(); return slide(back); }
+      case 'view': { const order = ['home', 'rooms', 'club', 'scrims', 'account']; const back = order.indexOf(ds.view) < order.indexOf(st.view); st.view = ds.view; if (ds.view === 'rooms' && st.connected) Promise.all([getRooms(), getLiveMatches()]).then(([l, lm]) => { st.roomList = l; st.liveMatches = lm; render(); }); render(); return slide(back); }
       case 'reconnect': return run(async () => { Object.assign(st, await api('reconnect')); toast('Reconectando ao servidor…'); }, 'reconnect');
       case 'mm-join': return run(async () => { st.matchmaking = await call('matchmaking.join', { mode: st.mmForm.mode, bestOf: Number(st.mmForm.bestOf) || 3 }); toast('Na fila de matchmaking!'); }, 'mm');
       case 'mm-leave': return run(async () => { st.matchmaking = await call('matchmaking.leave'); toast('Saiu da fila.'); }, 'mm');
@@ -1884,7 +1952,29 @@ function start() {
         st.activeRoom = await call('room.join', { roomId: id, password });
         toast(`Entrou na sala ${st.activeRoom.name}!`);
       }, 'room-join');
-      case 'room-refresh': return run(async () => { st.roomList = await getRooms(); }, 'room-refresh');
+      case 'room-refresh': return run(async () => { const [l, lm] = await Promise.all([getRooms(), getLiveMatches()]); st.roomList = l; st.liveMatches = lm; }, 'room-refresh');
+      case 'room-spectate-code': return run(async () => {
+        const code = (st.rmForm.code || val('rlo-rm-code')).trim().toUpperCase();
+        if (!code) { toast('Digite o código da sala ou partida.'); return; }
+        st.spectate = await api('live.spectate', { code });
+        st.rmForm.code = '';
+        toast('Abrindo Rocket League no modo Espectador (Spec)…');
+      }, 'spectate');
+      case 'room-spectate-id': return run(async () => {
+        const target = (st.roomList || []).find((x) => x.id === id);
+        let password = '';
+        if (target?.hasPassword && st.activeRoom?.id !== id) { password = prompt('Senha da sala:') ?? ''; if (!password) return; }
+        st.spectate = await api('live.spectate', { roomId: id, password });
+        toast('Entrando na partida em modo Espectador (Spec)…');
+      }, 'spectate');
+      case 'scrim-spectate': return run(async () => {
+        st.spectate = await api('live.spectate', { scrimId: id });
+        toast('Entrando na partida em modo Espectador (Spec)…');
+      }, 'spectate');
+      case 'spectate-stop': return run(async () => {
+        st.spectate = await api('live.unspectate');
+        toast('Saindo do modo Espectador…');
+      }, 'spectate');
       case 'room-team': return run(async () => { st.activeRoom = await call('room.team', { team: ds.v }); }, 'room-team');
       case 'room-ready': return run(async () => { st.activeRoom = await call('room.ready'); }, 'room-ready');
       case 'room-leave': return run(async () => { await call('room.leave'); st.activeRoom = null; st.roomList = await getRooms(); }, 'room-leave');
@@ -1945,6 +2035,8 @@ function start() {
         upsertScrim(await call('scrim.report', { scrimId: id, ...((sc?.link?.bestOf || 1) > 1 ? { hostWins: h, guestWins: g } : { hostGoals: h, guestGoals: g }) }));
       });
       case 'live-run': return run(async () => { st.run = await api('live.run', { scrimId: id }); });
+      case 'live-rejoin': return run(async () => { st.run = await api('live.rejoin', { scrimId: id }); toast('Entrando novamente na partida…'); }, 'live-rejoin');
+      case 'live-leave-preset': return run(async () => { st.run = await api('live.leaveForPreset'); toast('Saindo da partida para trocar preset…'); });
       case 'live-cancel': return run(async () => { st.run = await api('live.cancel'); });
       case 'live-answer': return run(async () => { st.run = await api('live.answer', { choice: ds.v }); });
       case 'load-saves': return run(async () => { st.saves = await api('saves'); });

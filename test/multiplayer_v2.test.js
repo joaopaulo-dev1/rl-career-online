@@ -451,3 +451,77 @@ test('Scenario 13: UI navigation actions, dedicated server URL validation & synt
   assert.ok(preloadSrc.includes('resetRoomState()'));
   assert.ok(preloadSrc.includes('requestAnimationFrame'));
 });
+
+test('Scenario 15: mid-match quit-for-preset rejoin, TAB titles sync, and live Spectator (Spec) mode by code & relay', async () => {
+  const srv = await startTestServer({ room: true });
+  try {
+    const H = await srv.registerAndConnect('SpecHost', 'BlueClub');
+    const G = await srv.registerAndConnect('SpecGuest', 'OrangeClub');
+    const S = await srv.registerAndConnect('Watcher', 'WatchClub');
+
+    // Both players sync their offline career Locker titles + Rocket League names
+    await H.ok('profile.sync', { rlName: 'HostRL', title: { id: 'RLCS_2026_World_Champion', text: 'RLCS 2027 World Champion', display: 'RLCS 2027 World Champion' } });
+    await G.ok('profile.sync', { rlName: 'GuestRL', title: { id: 'RLCS_2026_Contender', text: 'RLCS 2027 Contender', display: 'RLCS 2027 Contender' } });
+
+    const rm = await H.ok('room.create', { name: 'ScrimComSpec', bestOf: 3 });
+    await G.ok('room.join', { code: rm.code });
+    const started = await H.ok('room.start');
+    const scrimId = started.scrimId;
+
+    // Host broadcasts LAN addr and enters IN_GAME
+    await H.ok('scrim.signal', { scrimId, kind: 'addr', data: { game: 1, addrs: ['26.128.71.70'] } });
+    await H.ok('match.ready', { scrimId, game: 1, ready: true, botsReady: true, hosting: true, seated: true, loaded: true, stage: 'started', rlName: 'HostRL', hostAddrs: ['26.128.71.70'] });
+    await G.ok('match.ready', { scrimId, game: 1, ready: true, seated: true, loaded: true, stage: 'started', rlName: 'GuestRL' });
+
+    // Guest leaves mid-match to change preset -> must NOT fail the session!
+    await G.ok('scrim.stage', { scrimId, stage: 'left', msg: 'Trocando preset', game: 1, name: 'GuestRL' });
+    const afterLeft = await H.ok('match.state', { scrimId });
+    assert.notEqual(afterLeft.state, 'FAILED');
+    assert.equal(afterLeft.participants.find((p) => p.userId === G.user.id).stage, 'left');
+
+    // Guest requests match.joinInfo for seamless Rejoin -> gets hostAddrs + both offline career titles
+    const joinInfo = await G.ok('match.joinInfo', { scrimId });
+    assert.deepEqual(joinInfo.hostAddrs, ['26.128.71.70']);
+    assert.equal(joinInfo.scrim.profiles[H.user.id].title.display, 'RLCS 2027 World Champion');
+    assert.equal(joinInfo.scrim.profiles[G.user.id].title.display, 'RLCS 2027 Contender');
+
+    // Live matches & room list expose canSpectate for Salas & Fila
+    const rooms = await S.ok('room.list');
+    assert.equal(rooms[0].canSpectate, true);
+    const liveList = await S.ok('match.liveList');
+    assert.equal(liveList.length, 1);
+    assert.equal(liveList[0].code, rm.code);
+
+    // Spectator joins by room code -> Host receives spectators push with SpectatorRL
+    const specPushP = H.waitPush((m) => m.push === 'spectators' && m.data.scrimId === scrimId && m.data.spectators.length === 1);
+    const specInfo = await S.ok('room.spectate', { code: rm.code, rlName: 'SpectatorRL' });
+    assert.equal(specInfo.scrim.role, 'spectator');
+    assert.deepEqual(specInfo.hostAddrs, ['26.128.71.70']);
+    assert.equal(specInfo.scrim.profiles[H.user.id].title.display, 'RLCS 2027 World Champion');
+    const specPush = await specPushP;
+    assert.equal(specPush.data.spectators[0].rlName, 'SpectatorRL');
+
+    // Spectator is allowed to connect to /relay with host mux!
+    const pw = specInfo.scrim.link.password;
+    const hostWs = srv.openRelay(H.token, scrimId, pw, true);
+    const specWs = srv.openRelay(S.token, scrimId, pw, false);
+    await Promise.all([hostWs, specWs].map((ws) => new Promise((r) => ws.once('open', r))));
+    await new Promise((r) => setTimeout(r, 40));
+    const echoed = new Promise((resolve) => {
+      hostWs.on('message', (data, bin) => { if (bin) hostWs.send(data, { binary: true }); });
+      specWs.on('message', (data, bin) => { if (bin) resolve(data); });
+    });
+    specWs.send(Buffer.from('spec-packet'), { binary: true });
+    const back = await echoed;
+    assert.equal(back.toString('utf8'), 'spec-packet');
+    hostWs.close();
+    specWs.close();
+
+    // Unspectate cleanly removes spectator
+    await S.ok('room.unspectate', { scrimId });
+    const afterUn = await H.ok('match.state', { scrimId });
+    assert.equal(afterUn.spectatorCount, 0);
+  } finally {
+    await srv.shutdown();
+  }
+});

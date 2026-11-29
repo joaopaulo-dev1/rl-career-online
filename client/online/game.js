@@ -142,7 +142,7 @@ function onSeatState(fn) {
   return () => seatListeners.delete(fn);
 }
 
-let seat = { role: 'off', match: '', clear: 0, disconnect: 0, kickoff: false, fill: false, showTags: true, roster: '' };
+let seat = { role: 'off', match: '', clear: 0, disconnect: 0, titlesSeq: 0, kickoff: false, fill: false, spectators: '' };
 
 function seatCmd(change) {
   const dir = seatDir();
@@ -327,7 +327,12 @@ async function openGame({ current, status }) {
   hub('bakkes').repairDetailed(bmDir, hubPaths().pluginDll, app.getVersion());
 
   if (await isRunning('RocketLeague.exe')) {
-    if (await rconUp()) { status('Rocket League já está aberto com o BakkesMod.'); return true; }
+    // Give BakkesMod RCON up to 3 quick checks (e.g. if RL just finished returning to lobby from a previous scrim)
+    for (let tryRcon = 0; tryRcon < 3; tryRcon++) {
+      if (await rconUp(2500)) { status('Rocket League já está aberto com o BakkesMod.'); return true; }
+      if (!current()) return false;
+      await sleep(500);
+    }
     status('Reabrindo o Rocket League no modo do Hub (sem EAC)…');
     await killRocketLeague();
     for (let i = 0; i < 40 && await isRunning('RocketLeague.exe'); i++) await sleep(400);
@@ -574,8 +579,9 @@ function careerTitle(career, sp) {
   if (!career || !sp) return null;
   let t = null;
   try {
+    const selected = career.state.locker?.title ?? career.state.careerPlus?.selectedTitle;
     t = sp.id === career.state.userPlayerId
-      ? require(path.join(HUB, 'engine', 'titles')).chosen(sp, career.state.careerPlus?.selectedTitle)
+      ? require(path.join(HUB, 'engine', 'titles')).chosen(sp, selected)
       : engine().bestTitle(sp);
   } catch (e) { log('title:', e.message); }
   if (!t || !TITLE_ID.test(String(t.id))) return null;
@@ -585,8 +591,28 @@ function careerTitle(career, sp) {
 
 // Extracts the player's offline career profile (equipped title/tag, achievements, level, overall)
 // directly from the existing Career Hub save — never creates a second progression system.
+function latestCareerState() {
+  const open = hubCore()?.state;
+  if (open?.players?.length) return { state: open, saveName: open.leagueName || '' };
+  const dir = path.join(app.getPath('userData'), 'saves');
+  let best = null;
+  try {
+    for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.json'))) {
+      try {
+        const file = path.join(dir, f);
+        const at = fs.statSync(file).mtimeMs;
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (parsed?.state?.players?.length && (!best || at > best.at)) {
+          best = { state: parsed.state, saveName: parsed.name || '', at };
+        }
+      } catch { /* ignore */ }
+    }
+  } catch { /* no saves */ }
+  return best;
+}
+
 function careerProfile(club) {
-  const career = club ? clubCareer(club) : null;
+  const career = (club ? clubCareer(club) : null) || latestCareerState();
   const st = career?.state || hubCore()?.state || null;
   const you = st?.players?.find((p) => p.id === st.userPlayerId) || null;
   const title = career && you ? careerTitle(career, you) : null;
@@ -634,8 +660,9 @@ function freshPlayers(club) {
   return changed ? players : null;
 }
 
-// Writes deduplicated titles.txt for rlcareermode.dll (one unique key per player).
-function writeTitles(scrim, userId, remotes = []) {
+// Writes deduplicated titles.txt for rlcareermode.dll so offline career tags appear cleanly
+// under player and bot names on the TAB scoreboard (never floating over cars during gameplay).
+function writeTitles(scrim, userId, remotes = [], localTitle = null) {
   const file = pluginDir('titles.txt');
   if (!file) return;
   let keyOf;
@@ -643,47 +670,37 @@ function writeTitles(scrim, userId, remotes = []) {
   const seen = new Set();
   const lines = [];
   const pushLine = (key, t) => {
-    if (!key || !t || !TITLE_ID.test(t.id) || seen.has(key)) return;
+    if (!key || !t || !TITLE_ID.test(String(t.id || '')) || seen.has(key)) return;
     seen.add(key);
-    lines.push([key, t.id, tidy(t.text)].join('\t'));
+    lines.push([key, String(t.id), tidy(t.text)].join('\t'));
   };
-  const me = seatOf(scrim, userId).player;
-  pushLine('@you', me?.title);
+  const isSpec = scrim.role === 'spectator';
+  const me = isSpec ? null : seatOf(scrim, userId).player;
+  pushLine('@you', localTitle || me?.title);
   // Remote human players get priority so their Rocket League name is never shadowed by a bot.
-  for (const r of remotes) pushLine(keyOf(r.name), r.title);
+  for (const r of remotes) {
+    if (!r?.title) continue;
+    if (r.name) pushLine(keyOf(r.name), r.title);
+    if (r.nick) pushLine(keyOf(r.nick), r.title);
+  }
   for (const club of [scrim.hostClub, scrim.guestClub]) {
     if (!club) continue;
     for (const p of botStarters(club)) pushLine(keyOf(p.name), p.title);
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, ["// key\ttitle id\ttext (empty: the game's own)", ...lines, ''].join('\n'));
+  try { seatCmd({ titlesSeq: Date.now() }); } catch { /* ignore */ }
 }
 
-// Encodes server-synchronized identities for RLCareerOnline.dll in-game overlay:
-// "rlName=DisplayNick~CareerTag~team|..."
-const sanitizeField = (s) => String(s || '').replace(/[|=~"\r\n\\]/g, ' ').trim().slice(0, 48);
-function buildRosterString(scrim, remotes = []) {
-  const items = [];
-  for (const r of remotes) {
-    if (!r?.name) continue;
-    const rl = sanitizeField(r.name);
-    const nick = sanitizeField(r.nick || r.handle || r.name);
-    const title = sanitizeField(r.title?.display || r.title?.text || '');
-    const team = r.team === 0 || r.team === 1 ? r.team : -1;
-    if (rl) items.push(`${rl}=${nick}~${title}~${team}`);
-  }
-  for (const [club, team] of [[scrim.hostClub, 0], [scrim.guestClub, 1]]) {
-    if (!club) continue;
-    for (const p of botStarters(club)) {
-      if (!p?.title?.display) continue;
-      items.push(`${sanitizeField(p.name)}=${sanitizeField(p.name)}~${sanitizeField(p.title.display)}~${team}`);
-    }
-  }
-  return items.join('|');
+function updateSpectators(names = []) {
+  const cleanNames = (Array.isArray(names) ? names : [])
+    .map((n) => String(n || '').trim())
+    .filter((n) => n && !/["\\|]/.test(n));
+  try { seatCmd({ spectators: cleanNames.join('|') }); } catch { /* ignore */ }
 }
 
-function updateInGameRoster(scrim, remotes = []) {
-  seatCmd({ roster: buildRosterString(scrim, remotes), showTags: true });
+function updateInGameRoster() {
+  // No floating over-car text; career tags are displayed natively on the TAB scoreboard via writeTitles().
 }
 
 function careerSettings(career) {
@@ -965,12 +982,18 @@ async function hostMatch(scrim, game, bots, current, remote = { blue: [], humans
 
   // Ensure any leftover bots from a previous game are stopped cleanly BEFORE creating the new match.
   if (cars) await stopCareerBots().catch(() => {});
+  // If Rocket League is still sitting inside a previous match/post-game screen, return cleanly to lobby first!
+  if (seatState()?.inGame) {
+    await disconnectMatch(current).catch(() => {});
+    if (!current()) return null;
+  }
 
   const before = seatState()?.gen;
   const isNew = () => { const st = seatState(); return !!st && st.inGame && st.server && st.gen !== before; };
   const blue = (remote.blue || []).filter((n) => !/["\\|]/.test(n));
+  const specs = (remote.spectators || []).filter((n) => !/["\\|]/.test(n));
   const arena = arenaFor(scrim, game);
-  seatCmd({ role: 'host', match: armId, kickoff: false, fill: !cars, blue: blue.join('|'), humans: remote.humans, map: arena.upk });
+  seatCmd({ role: 'host', match: armId, kickoff: false, fill: !cars, blue: blue.join('|'), spectators: specs.join('|'), humans: remote.humans, map: arena.upk });
   if (!await until(() => seatState()?.map === arena.upk, 3000, current, 80)) log('map not set by seat plugin:', arena.upk);
   if (!current()) return null;
 
@@ -1064,6 +1087,19 @@ function joinMatch(scrim, game, to, side = 'orange') {
   return rconSend(['rcon_refresh_allowed', 'rlcareer_disarm', joinCommand(to)]);
 }
 
+function joinSpectate(scrim, game, to) {
+  joinedFrom = seatState()?.gen;
+  seatCmd({ role: 'spectator', match: armIdOf(scrim.id, game), kickoff: false, fill: false });
+  return rconSend(['rcon_refresh_allowed', 'rlcareer_disarm', joinCommand(to)]);
+}
+
+function spectatorSeated(scrim, game) {
+  const st = seatState();
+  return !!st && st.match === String(armIdOf(scrim.id, game)) && st.gen !== joinedFrom && !!st.inGame && !st.server && !!st.isSpectator;
+}
+
+const isInGame = () => !!seatState()?.inGame;
+
 const rejoin = (to) => rconSend(['rcon_refresh_allowed', joinCommand(to)]);
 
 function armGuest(scrim, game, side = 'guest') {
@@ -1097,8 +1133,25 @@ function readResult(scrimId, game) {
   } catch { return null; }
 }
 
-async function endMatch({ killBots = false } = {}) {
-  try { seatCmd({ role: 'off', match: '', kickoff: false, map: '', ask: 0, roster: '' }); } catch (e) { log('seat plugin:', e.message); }
+function clearAbandonedResult(scrimId, game) {
+  const dir = pluginDir('');
+  if (!dir) return;
+  const file = path.join(dir, 'last_result.json');
+  try {
+    const r = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (String(r.matchId) === String(armIdOf(scrimId, game)) && r.abandoned) {
+      fs.rmSync(file, { force: true });
+    }
+  } catch { /* ignore */ }
+}
+
+async function endMatch({ killBots = false, returnToLobby = true } = {}) {
+  try {
+    if (returnToLobby && seatState()?.inGame) {
+      await disconnectMatch(() => true).catch(() => {});
+    }
+    seatCmd({ role: 'off', match: '', kickoff: false, map: '', ask: 0, spectators: '' });
+  } catch (e) { log('seat plugin:', e.message); }
   await rconSend(['rcon_refresh_allowed', 'rlcareer_disarm'], 3000).catch(() => {});
   if (killBots) await killRlbotTree().catch(() => {});
   else await stopCareerBots().catch(() => {});
@@ -1167,10 +1220,10 @@ function timeoutTalk(club, { played, bestOf, us, them }) {
 
 module.exports = {
   prepareGame, raiseCard, lowerCard, drawScoreBug, writeLogos, logoDataUrl,
-  hostMatch, joinMatch, rejoin, armGuest, disconnectMatch, startKickoff, kickedOff,
+  hostMatch, joinMatch, joinSpectate, spectatorSeated, rejoin, armGuest, disconnectMatch, startKickoff, kickedOff,
   prewarmBots, stopCareerBots, killRlbotTree, ensureSeatIpc, closeSeatIpc, onSeatState,
-  freshPlayers, careerProfile, readResult, seatOf, writeTitles, updateInGameRoster, starters,
-  localName, inGamePing, endMatch, guestInMatch, guestSeated, inMatch, HOST_PORT,
+  freshPlayers, careerProfile, readResult, clearAbandonedResult, seatOf, writeTitles, updateInGameRoster, updateSpectators, starters,
+  localName, inGamePing, isInGame, endMatch, guestInMatch, guestSeated, inMatch, HOST_PORT,
   localAddrs, directHost, directHostCandidates, arenaFor, arenaName, askJoin, joinAnswer, endAsk,
   careerBotInputs, botTeams, botPlayers, botTeamClub, botTeamInputs, readTactic, writeGuestTactic,
   offerTimeout, timeoutCalled, closeTimeout, timeoutTalk,

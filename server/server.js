@@ -30,7 +30,7 @@ const MAX_PENDING_INVITES = 5;
 const SCRIM_FORMATS = [3];
 const PLAYER_NAME_RE = /^[^\u0000-\u001f<>]{1,24}$/u;
 const NATION_RE = /^[\p{L} .'-]{0,24}$/u;
-const LIVE_STAGES = ['launching', 'deciding', 'ready', 'hosting', 'joining', 'started', 'failed'];
+const LIVE_STAGES = ['launching', 'deciding', 'ready', 'hosting', 'joining', 'started', 'left', 'failed'];
 const LOGO_RE = /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/;
 const MAX_LOGO_CHARS = 96 * 1024;
 const LINK_PORTS = [20000, 40000];
@@ -388,12 +388,15 @@ function createServer({ dbFile = ':memory:', trustProxy = false, room = false, t
   const vsBots = (s) => s.guest === s.host;
   const isCareer = (s) => s.kind === 'career';
 
-  function scrimView(s, viewer) {
+  function scrimView(s, viewer, opts = {}) {
     const host = q.userById.get(s.host);
     const guest = q.userById.get(s.guest);
     const hostProf = profileView(s.host);
     const guestProf = profileView(s.guest);
-    const { role, side } = placeIn(s, viewer) || { role: 'guest', side: 'guest' };
+    const place = placeIn(s, viewer);
+    const isSpec = opts.spectator || (!place && matchMgr.isSpectator(s.id, viewer));
+    const { role, side } = place || (isSpec ? { role: 'spectator', side: 'spectator' } : { role: 'guest', side: 'guest' });
+    const sigs = isSpec ? (signals.get(s.id)?.host || null) : theirSignals(s, viewer);
     return {
       id: s.id, mode: s.mode, format: s.format, status: s.status, vsBots: vsBots(s), career: isCareer(s),
       host: { userId: host.id, nick: host.nick, tag: host.tag, handle: handleOf(host), rlName: hostProf.rlName, title: hostProf.title },
@@ -410,9 +413,9 @@ function createServer({ dbFile = ':memory:', trustProxy = false, room = false, t
       result: s.result ? JSON.parse(s.result) : null,
       stages: stages.get(s.id) || null,
       matchState: matchMgr.sessionView(matchMgr.sessions.get(s.id)) || null,
-      signals: theirSignals(s, viewer),
-      myReport: JSON.parse((side === 'host' ? s.host_report : s.guest_report) || 'null'),
-      theirReport: JSON.parse((side === 'host' ? s.guest_report : s.host_report) || 'null'),
+      signals: sigs,
+      myReport: isSpec ? null : JSON.parse((side === 'host' ? s.host_report : s.guest_report) || 'null'),
+      theirReport: isSpec ? null : JSON.parse((side === 'host' ? s.guest_report : s.host_report) || 'null'),
       created: s.created, updated: s.updated,
     };
   }
@@ -792,7 +795,9 @@ function createServer({ dbFile = ':memory:', trustProxy = false, room = false, t
       return scrimView(q.scrim.get(s.id), u.id);
     },
     'scrim.logos': (u, { scrimId }) => {
-      const s = scrimFor(u.id, scrimId, { mates: true });
+      const s = q.scrim.get(Number(scrimId));
+      const allowed = s && (placeIn(s, u.id) || matchMgr.isSpectator(s.id, u.id));
+      if (!allowed) throw new ApiError('not_found', 'Scrim não encontrada.');
       const logo = (raw) => (raw ? JSON.parse(raw).logo || null : null);
       return { host: logo(s.host_club), guest: logo(s.guest_club) };
     },
@@ -833,7 +838,7 @@ function createServer({ dbFile = ':memory:', trustProxy = false, room = false, t
           stage,
           msg: cur[key].msg,
           rlName: resolvedName,
-          gameOpen: ['deciding', 'ready', 'hosting', 'joining', 'started'].includes(stage),
+          gameOpen: ['deciding', 'ready', 'hosting', 'joining', 'started', 'left'].includes(stage),
           ready: ['ready', 'hosting', 'joining', 'started'].includes(stage),
           hosting: stage === 'hosting' || (place.role === 'host' && stage === 'started'),
           seated: stage === 'started' || (place.role === 'host' && stage === 'hosting'),
@@ -841,7 +846,8 @@ function createServer({ dbFile = ':memory:', trustProxy = false, room = false, t
         });
       } catch { /* session might be terminal */ }
       const data = { scrimId: s.id, stages: cur };
-      for (const uid of scrimUsers(s)) push(uid, 'scrimStage', data);
+      const targets = new Set([...scrimUsers(s), ...matchMgr.spectatorsOf(s.id)]);
+      for (const uid of targets) push(uid, 'scrimStage', data);
       return data;
     },
     'scrim.signal': (u, { scrimId, kind, data }) => {
@@ -857,7 +863,9 @@ function createServer({ dbFile = ':memory:', trustProxy = false, room = false, t
       if (kind === 'addr' && role === 'host' && Array.isArray(cur[role].addr?.addrs)) {
         try { matchMgr.updateParticipant(s.id, u.id, { hostAddrs: cur[role].addr.addrs }); } catch { /* ignore */ }
       }
-      const to = role === 'host' ? scrimUsers(s).filter((id) => id !== s.host) : [s.host];
+      const to = role === 'host'
+        ? [...new Set([...scrimUsers(s).filter((id) => id !== s.host), ...matchMgr.spectatorsOf(s.id)])]
+        : [s.host];
       for (const id of to) push(id, 'scrimSignal', { scrimId: s.id, from: role, kind, data: cur[role][kind] });
       return { ok: true };
     },
@@ -938,7 +946,7 @@ function createServer({ dbFile = ':memory:', trustProxy = false, room = false, t
       const link = s?.link ? JSON.parse(s.link) : null;
       const given = Buffer.from(String(url.searchParams.get('key') || ''));
       const keyOk = !!link && link.password && given.length === Buffer.byteLength(link.password) && crypto.timingSafeEqual(given, Buffer.from(link.password));
-      const participant = s && placeIn(s, user.id);
+      const participant = s && (placeIn(s, user.id) || (matchMgr.isSpectator(s.id, user.id) ? { role: 'spectator', side: 'spectator' } : null));
       if (!s || !['live', 'disputed'].includes(s.status) || !participant || !keyOk) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         return socket.destroy();
@@ -1011,6 +1019,7 @@ function createServer({ dbFile = ':memory:', trustProxy = false, room = false, t
         profile: profileView(user.id),
         friends: friendsList(user.id),
         room: matchMgr.commands['room.current'](user),
+        liveMatches: matchMgr.listLiveMatches(),
         serverMode: room ? 'room' : 'dedicated',
         serverTs: now(),
       },

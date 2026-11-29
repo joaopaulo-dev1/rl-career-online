@@ -32,7 +32,8 @@ const ALLOWED_CALLS = new Set([
   'club.save', 'club.of', 'club.logo', 'club.invite', 'club.respond', 'club.remove', 'club.leave',
   'scrim.invite', 'scrim.bots', 'scrim.respond', 'scrim.cancel', 'scrim.report', 'scrim.list',
   'room.list', 'room.current', 'room.create', 'room.join', 'room.leave', 'room.team', 'room.ready', 'room.start', 'room.close',
-  'match.state', 'match.ready', 'match.gameEnd', 'match.cleaned',
+  'room.spectate', 'room.unspectate',
+  'match.liveList', 'match.joinInfo', 'match.state', 'match.ready', 'match.gameEnd', 'match.cleaned',
   'matchmaking.join', 'matchmaking.leave', 'matchmaking.status',
   'career.get', 'career.create', 'career.join', 'career.leave', 'career.start', 'career.play', 'career.end', 'career.logo',
   'career.roster', 'career.simulate', 'career.simAnswer', 'career.day', 'career.trainSet', 'career.train',
@@ -53,8 +54,10 @@ const pending = new Map();
 const uiClients = new Set();
 let live = null;
 let run = null;
+let specRun = null;
 const stagesOf = new Map();
 const matchStates = new Map();
+const spectatorsOf = new Map();
 const lastStatus = new Map();
 const careerIds = new Set();
 const signalsOf = new Map();
@@ -187,6 +190,8 @@ async function signIn() {
 
 function goToRoom(origin) {
   if (run?.active) throw new Error('Tem uma partida ao vivo rodando: pare ela antes de trocar de servidor/sala.');
+  stopRun();
+  stopSpectate();
   stopLive();
   if (origin && origin !== ownRoom) {
     settings.joined = origin;
@@ -204,6 +209,7 @@ function goToRoom(origin) {
   resetNetDiag();
   stagesOf.clear();
   matchStates.clear();
+  spectatorsOf.clear();
   lastStatus.clear();
   signalsOf.clear();
   careerIds.clear();
@@ -303,6 +309,7 @@ const state = () => ({
   net: netView(),
   live: liveState(),
   run: runState(),
+  spectate: spectateState(),
   update: update.view(),
 });
 
@@ -403,6 +410,7 @@ function connect() {
       emit('state', state());
       emit('friends', msg.data.friends);
       if (msg.data.room !== undefined) emit('room', msg.data.room);
+      if (msg.data.liveMatches !== undefined) emit('liveMatches', msg.data.liveMatches);
       startPingLoop();
       call('scrim.list').then((list) => list.forEach(noteScrim)).catch(() => {});
       keepClub().then((c) => syncClub().then(() => syncProfile(c))).catch((e) => log('sync on hello:', e.message));
@@ -411,6 +419,17 @@ function connect() {
     if (msg.push === 'scrim') onScrim(msg.data);
     if (msg.push === 'scrimStage') stagesOf.set(msg.data.scrimId, msg.data.stages);
     if (msg.push === 'matchState') matchStates.set(msg.data.scrimId, msg.data);
+    if (msg.push === 'spectators') {
+      spectatorsOf.set(msg.data.scrimId, msg.data.spectators || []);
+      if (run?.active && run.role === 'host' && run.scrimId === msg.data.scrimId) {
+        game.updateSpectators((msg.data.spectators || []).map((x) => x.rlName).filter(Boolean));
+      }
+    }
+    if (msg.push === 'spectateEnd') {
+      if (specRun?.active && specRun.scrimId === msg.data.scrimId) {
+        stopSpectate('A partida terminou. Voltando ao lobby do Rocket League.');
+      }
+    }
     if (msg.push === 'scrimSignal') onSignal(msg.data);
     if (msg.push) emit(msg.push, msg.data);
   });
@@ -725,8 +744,46 @@ function runState() {
     scrimId: run.scrimId, role: run.role, step: run.step, matchState: run.matchState || 'LOBBY',
     msg: run.msg, error: run.error, active: run.active,
     game: run.game, bestOf: run.bestOf, games: run.games, asking: !!run.ask,
+    canRejoin: !!run.canRejoin,
     transport: netDiag.transport,
   } : null;
+}
+
+function spectateState() {
+  return specRun ? {
+    scrimId: specRun.scrimId, active: specRun.active, step: specRun.step,
+    msg: specRun.msg, error: specRun.error, game: specRun.game,
+    hostName: specRun.hostName, guestName: specRun.guestName,
+    transport: netDiag.transport,
+  } : null;
+}
+
+function buildRemotesForScrim(s, viewerId, isSpectator = false) {
+  const out = [];
+  const ms = matchStates.get(s.id) || s.matchState || null;
+  const stg = stagesOf.get(s.id) || s.stages || {};
+  const msByUid = new Map((ms?.participants || []).map((p) => [p.userId, p]));
+  const add = (k, uObj, club, isMate, team) => {
+    if (!uObj) return;
+    const pMs = msByUid.get(uObj.userId);
+    const prof = s.profiles?.[uObj.userId];
+    const rlName = stg[k]?.name || pMs?.rlName || uObj.rlName || prof?.rlName || '';
+    const player = isMate
+      ? club?.players?.find((p) => p.human?.userId === uObj.userId)
+      : club?.players?.find((p) => p.id === club?.me);
+    // Prioritize freshly synced offline career profile title (from Locker), falling back to saved club title.
+    const title = prof?.title || pMs?.title || uObj.title || player?.title || null;
+    const nick = uObj.nick || uObj.handle || rlName;
+    if (rlName || nick) out.push({ name: rlName || nick, nick, handle: uObj.handle, title, team });
+  };
+  if (isSpectator || s.role !== 'host') add('host', s.host, s.hostClub, false, 0);
+  if ((isSpectator || s.role !== 'guest') && !s.vsBots) add('guest', s.guest, s.guestClub, false, 1);
+  for (const m of s.mates || []) {
+    if (!isSpectator && m.userId === viewerId) continue;
+    const club = m.side === 'host' ? s.hostClub : s.guestClub;
+    add(`mate:${m.userId}`, m, club, true, m.side === 'host' ? 0 : 1);
+  }
+  return out;
 }
 
 function noteScrim(s) {
@@ -767,14 +824,15 @@ function stopRun(reason) {
   netDiag.transport = 'none';
   try { game.lowerCard(); } catch { /* no card up */ }
   try { game.closeTimeout(); } catch { /* ignore */ }
-  if (r.armed) { r.armed = false; game.endMatch({ killBots: r.role === 'host' }).catch(() => {}); }
+  if (r.armed) { r.armed = false; game.endMatch({ killBots: r.role === 'host', returnToLobby: true }).catch(() => {}); }
   stopLive();
   emit('run', runState());
   emit('net', netView());
 }
 
-async function startRun(scrimOrId) {
+async function startRun(scrimOrId, opts = {}) {
   if (run?.active) throw new Error('Já tem uma partida ao vivo rodando neste PC.');
+  stopSpectate();
   let s = typeof scrimOrId === 'object' ? scrimOrId : null;
   if (!s) {
     const list = await call('scrim.list');
@@ -783,10 +841,15 @@ async function startRun(scrimOrId) {
   }
   if (!s || s.mode !== 'live' || !['live', 'disputed'].includes(s.status)) throw new Error('Essa scrim não está ao vivo.');
   if (!s.hostClub || !s.guestClub) throw new Error('Os dois precisam ter um clube salvo.');
+  const initialGame = Math.max(1, Number(opts.initialGame) || Number(s.matchState?.game) || 1);
   const r = {
-    scrimId: s.id, role: s.role, step: 'launching', matchState: 'PREPARING',
-    msg: 'Preparando partida…', error: null, active: true, armed: false,
-    game: 1, bestOf: s.link?.bestOf || 1, games: [],
+    scrimId: s.id, role: s.role, step: 'launching', matchState: opts.rejoin ? 'IN_GAME' : 'PREPARING',
+    msg: opts.rejoin ? 'Reconectando à partida em andamento…' : 'Preparando partida…',
+    error: null, active: true, armed: false, canRejoin: false,
+    rejoinRequested: false, leaveRequested: false,
+    rejoinMode: !!opts.rejoin,
+    initialHostAddrs: Array.isArray(opts.hostAddrs) ? opts.hostAddrs : (s.matchState?.hostAddrs || []),
+    game: initialGame, bestOf: s.link?.bestOf || 1, games: Array.isArray(s.matchState?.games) ? [...s.matchState.games] : [],
   };
   run = r;
   emit('run', runState());
@@ -849,36 +912,56 @@ async function liveRun(s, r) {
   const matesAre = (steps, n) => mateKeys.every((k) => at(k, steps, n));
   const signals = () => signalsOf.get(s.id) || {};
 
-  // Build synchronized remote identities (combining server profile, matchState, and stages so rlName & titles NEVER disappear).
-  const remotes = () => {
-    const out = [];
-    const ms = matchStates.get(s.id);
-    const msByUid = new Map((ms?.participants || []).map((p) => [p.userId, p]));
-    const add = (k, uObj, club, isMate, team) => {
-      if (!uObj) return;
-      const pMs = msByUid.get(uObj.userId);
-      const prof = s.profiles?.[uObj.userId];
-      const rlName = stageOf(k)?.name || pMs?.rlName || uObj.rlName || prof?.rlName || '';
-      const player = isMate
-        ? club?.players?.find((p) => p.human?.userId === uObj.userId)
-        : club?.players?.find((p) => p.id === club?.me);
-      const title = player?.title || pMs?.title || uObj.title || prof?.title || null;
-      const nick = uObj.nick || uObj.handle || rlName;
-      if (rlName) out.push({ name: rlName, nick, handle: uObj.handle, title, team });
-    };
-    if (s.role !== 'host') add('host', s.host, s.hostClub, false, 0);
-    if (s.role !== 'guest' && !bots) add('guest', s.guest, s.guestClub, false, 1);
-    for (const m of s.mates || []) {
-      if (m.userId === user?.id) continue;
-      const club = m.side === 'host' ? s.hostClub : s.guestClub;
-      add(`mate:${m.userId}`, m, club, true, m.side === 'host' ? 0 : 1);
-    }
-    return out;
-  };
+  // Build synchronized remote identities for TAB scoreboard titles (titles.txt).
+  const remotes = () => buildRemotesForScrim(s, user?.id, false);
   const syncIdentitiesToGame = () => {
     const list = remotes();
-    try { game.writeTitles(s, user?.id, list); } catch (e) { log('titles:', e.message); }
-    try { game.updateInGameRoster(s, list); } catch (e) { log('roster:', e.message); }
+    const localTitle = game.careerProfile(myClub)?.title || null;
+    try { game.writeTitles(s, user?.id, list, localTitle); } catch (e) { log('titles:', e.message); }
+  };
+
+  // Helper to connect/reconnect Guest or Mate to host's LAN server (direct Radmin/LAN -> 4.5s relay failover).
+  const connectToHost = async (n, label, fallbackAddrs = []) => {
+    const addr = signals().addr?.game === n ? signals().addr : (fallbackAddrs.length ? { addrs: fallbackAddrs } : null);
+    const directList = game.directHostCandidates(addr?.addrs, { includeVpn: true });
+    const relayTarget = live?.joinPort ? { host: '127.0.0.1', port: live.joinPort, kind: 'relay' } : null;
+    const targets = [
+      ...directList.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
+      ...(relayTarget ? [relayTarget] : []),
+    ];
+    if (!targets.length) throw new Error('Nenhum caminho de rede disponível para conectar ao anfitrião.');
+
+    // Write TAB career tags BEFORE joining the arena so rlcareermode applies them immediately!
+    syncIdentitiesToGame();
+
+    let targetIdx = 0;
+    let to = targets[0];
+    netDiag.transport = to.kind;
+    emit('net', netView());
+
+    const mySideStr = me.team === 0 ? 'blue' : 'orange';
+    status(`${label}: entrando em ${game.arenaName(game.arenaFor(s, n))} (${to.kind === 'direct' ? `direto ${to.host}` : 'via relay'})…`, 'PREPARING');
+    await game.joinMatch(s, n, to, mySideStr);
+    await stage('joining', `${label}: conectando à arena…`, n, { matchState: 'PREPARING' });
+
+    let lastTry = Date.now();
+    await waitFor(() => game.guestSeated(s, n, me.team), 3 * 60000, 'Não deu para entrar na partida do anfitrião.', async () => {
+      const waitWindow = to.kind === 'direct' ? 4500 : 12000; // fast 4.5s direct->relay failover!
+      if (Date.now() - lastTry < waitWindow) return;
+      lastTry = Date.now();
+      if (targetIdx + 1 < targets.length) {
+        targetIdx++;
+        to = targets[targetIdx];
+        netDiag.transport = to.kind;
+        emit('net', netView());
+        status(`${label}: alternando conexão (${to.kind === 'direct' ? `direto ${to.host}` : 'via relay de baixa latência'})…`, 'PREPARING');
+      }
+      await game.rejoin(to).catch((e) => log('rejoin:', e.message));
+    });
+
+    syncIdentitiesToGame();
+    await game.armGuest(s, n, me.side);
+    await waitFor(() => game.inMatch(s, n), 15000, null);
   };
 
   const games = r.games;
@@ -901,7 +984,7 @@ async function liveRun(s, r) {
     if (!await game.prepareGame({ current, status }) || !current()) stopped();
     await syncProfile(); // push freshly read Rocket League localName + career tags
 
-    if (!s.career) {
+    if (!s.career && !r.rejoinMode) {
       game.lowerCard();
       await stage('deciding', 'Jogo aberto: confirme se deseja entrar na partida agora…', 1, { gameOpen: true, ready: false });
       const rival = bots ? s.guestClub?.name : (s.role === 'host' ? s.guest : s.host).handle;
@@ -934,14 +1017,19 @@ async function liveRun(s, r) {
       await prewarmPromise;
     }
 
-    for (let n = 1; ; n++) {
+    for (let n = r.game || 1; ; n++) {
       r.game = n;
+      r.canRejoin = false;
+      r.rejoinRequested = false;
+      r.leaveRequested = false;
       r.matchState = 'PREPARING';
       const g = series(n);
       const label = r.bestOf > 1 ? `Jogo ${n} (MD${r.bestOf}, ${g.hostWins} x ${g.guestWins})` : 'Partida';
-      if (n > 1) await game.raiseCard(s, logoPaths, `Jogo ${n}: ${bots ? 'preparando a partida' : 'preparando jogadores'}…`, g).catch((e) => log('card:', e.message));
-      if (s.role === 'guest') await signal('bots', { game: n, list: game.careerBotInputs(myClub, boosts) });
-      await stage('ready', `${label}: pronto. Aguardando participantes…`, n, { matchState: 'PREPARING', gameOpen: true, ready: true });
+      if (n > 1 && !r.rejoinMode) await game.raiseCard(s, logoPaths, `Jogo ${n}: ${bots ? 'preparando a partida' : 'preparando jogadores'}…`, g).catch((e) => log('card:', e.message));
+      if (s.role === 'guest' && !r.rejoinMode) await signal('bots', { game: n, list: game.careerBotInputs(myClub, boosts) });
+      if (!r.rejoinMode) {
+        await stage('ready', `${label}: pronto. Aguardando participantes…`, n, { matchState: 'PREPARING', gameOpen: true, ready: true });
+      }
       await game.drawScoreBug(s, logoPaths, g).catch((e) => log('score bug:', e.message));
       if (!mate) try { game.offerTimeout(s, n, g.timeout); } catch (e) { log('timeout row:', e.message); }
       if (live) live.rx = 0;
@@ -959,6 +1047,7 @@ async function liveRun(s, r) {
         syncIdentitiesToGame();
         r.armed = true;
         const remotesCount = (bots ? 0 : 1) + (s.mates || []).length;
+        const curSpecs = (spectatorsOf.get(s.id) || s.matchState?.spectators || []).map((x) => x.rlName).filter(Boolean);
 
         // PARALLEL START: as soon as LAN UDP 7777 is bound & stand-ins cleared, broadcast addr + hosting
         // so guest/mates start loading the map WHILE career bots finish spawning!
@@ -974,7 +1063,7 @@ async function liveRun(s, r) {
           s, n,
           { host: game.careerBotInputs(myClub, boosts), guest: guestBots() },
           current,
-          { blue, humans: remotesCount },
+          { blue, spectators: curSpecs, humans: remotesCount },
           onLanReady,
         );
         if (!hosted) stopped();
@@ -983,7 +1072,6 @@ async function liveRun(s, r) {
         if (remotesCount > 0) {
           status(`${label}: bots em campo! Aguardando jogadores entrarem…`, 'COUNTDOWN');
           await waitFor(() => game.guestInMatch(s, n), 3 * 60000, 'O adversário (ou um companheiro) não conseguiu entrar na partida.');
-          // Re-sync roster identities once remote PRIs are confirmed on field
           syncIdentitiesToGame();
           await waitFor(() => theyAre(['started'], n) && matesAre(['started'], n), 25000, null);
         }
@@ -992,67 +1080,91 @@ async function liveRun(s, r) {
         await waitFor(() => game.kickedOff(s, n), 5000, null);
       } else {
         // Guest OR Mate: connect via direct LAN/VPN first, with FAST 4.5s failover to low-latency multiplexed relay!
-        await waitFor(() => theyAre(['hosting', 'started'], n), firstWait(n), 'O anfitrião não abriu a partida.');
-        await waitFor(() => signals().addr?.game === n, 8000, null);
+        if (!r.rejoinMode) {
+          await waitFor(() => theyAre(['hosting', 'started'], n), firstWait(n), 'O anfitrião não abriu a partida.');
+          await waitFor(() => signals().addr?.game === n, 8000, null);
+        }
         r.armed = true;
-        const addr = signals().addr?.game === n ? signals().addr : null;
-        // Direct connection first (Radmin VPN 26.x / LAN / Tailscale), with fast 4.5s failover to low-latency relay.
-        const directList = game.directHostCandidates(addr?.addrs, { includeVpn: true });
-        const relayTarget = live?.joinPort ? { host: '127.0.0.1', port: live.joinPort, kind: 'relay' } : null;
-        const targets = [
-          ...directList.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
-          ...(relayTarget ? [relayTarget] : []),
-        ];
-        if (!targets.length) throw new Error('Nenhum caminho de rede disponível para conectar ao anfitrião.');
-
-        let targetIdx = 0;
-        let to = targets[0];
-        netDiag.transport = to.kind;
-        emit('net', netView());
-
-        const mySideStr = me.team === 0 ? 'blue' : 'orange';
-        status(`${label}: entrando em ${game.arenaName(game.arenaFor(s, n))} (${to.kind === 'direct' ? `direto ${to.host}` : 'via relay'})…`, 'PREPARING');
-        await game.joinMatch(s, n, to, mySideStr);
-        await stage('joining', `${label}: conectando à arena…`, n, { matchState: 'PREPARING' });
-
-        let lastTry = Date.now();
-        await waitFor(() => game.guestSeated(s, n, me.team), 3 * 60000, 'Não deu para entrar na partida do anfitrião.', async () => {
-          const waitWindow = to.kind === 'direct' ? 4500 : 12000; // fast 4.5s direct->relay failover!
-          if (Date.now() - lastTry < waitWindow) return;
-          lastTry = Date.now();
-          if (targetIdx + 1 < targets.length) {
-            targetIdx++;
-            to = targets[targetIdx];
-            netDiag.transport = to.kind;
-            emit('net', netView());
-            status(`${label}: alternando conexão (${to.kind === 'direct' ? `direto ${to.host}` : 'via relay de baixa latência'})…`, 'PREPARING');
-          }
-          await game.rejoin(to).catch((e) => log('rejoin:', e.message));
-        });
-
-        syncIdentitiesToGame();
-        await game.armGuest(s, n, me.side);
-        await waitFor(() => game.inMatch(s, n), 15000, null);
+        await connectToHost(n, label, r.initialHostAddrs);
+        r.rejoinMode = false;
       }
 
       game.lowerCard();
       await stage('started', `${label} em andamento.`, n, { matchState: 'IN_GAME', seated: true, loaded: true });
 
-      // Live game loop: relay tactics, timeout calls, and wait for match completion.
+      // Live game loop: supports mid-match quit-to-change-preset + rejoin via "Salas & Fila" for Guest/Mate!
       let res = null;
       let lastTactic = null;
       let called = false;
-      const hostMovedOn = () => mate && (theirs()?.game || 1) > n;
-      await waitFor(() => (res = game.readResult(s.id, n)) !== null || hostMovedOn(), 60 * 60000, 'O jogo não terminou em 1 hora.', async () => {
-        if (s.role === 'guest') {
-          const t = game.readTactic();
-          if (t && (t.seq !== lastTactic?.seq || t.mode !== lastTactic?.mode)) { lastTactic = t; await signal('tactic', t); }
+      const hostMovedOn = () => {
+        if (s.role === 'host') return false;
+        const ms = matchStates.get(s.id);
+        return (theirs()?.game || 1) > n || (ms && (ms.game > n || ['MATCH_END', 'NEXT_MATCH', 'FINISHED'].includes(ms.state)));
+      };
+
+      while (current()) {
+        let leftAt = 0;
+        let leftForPreset = false;
+        res = null;
+        await waitFor(() => {
+          const rRead = game.readResult(s.id, n);
+          if (rRead) {
+            if (s.role !== 'host' && rRead.abandoned && !hostMovedOn()) {
+              leftForPreset = true;
+              return true;
+            }
+            res = rRead;
+            return true;
+          }
+          if (hostMovedOn()) return true;
+          if (s.role !== 'host') {
+            if (r.leaveRequested) { leftForPreset = true; return true; }
+            if (!game.isInGame()) {
+              if (!leftAt) leftAt = Date.now();
+              else if (Date.now() - leftAt >= 1500) { leftForPreset = true; return true; }
+            } else {
+              leftAt = 0;
+            }
+          }
+          return false;
+        }, 60 * 60000, 'O jogo não terminou em 1 hora.', async () => {
+          if (s.role === 'guest') {
+            const t = game.readTactic();
+            if (t && (t.seq !== lastTactic?.seq || t.mode !== lastTactic?.mode)) { lastTactic = t; await signal('tactic', t); }
+          }
+          if (!called && g.timeout && game.timeoutCalled(s, n)) {
+            called = true;
+            status('Timeout pedido: a conversa com o time acontece ao fim deste jogo.');
+          }
+        });
+
+        if (!leftForPreset) break;
+
+        // Player (Guest/Mate) left the match to change car preset — keep match alive & offer Rejoin!
+        if (r.leaveRequested) {
+          r.leaveRequested = false;
+          await game.disconnectMatch(current).catch(() => {});
         }
-        if (!called && g.timeout && game.timeoutCalled(s, n)) {
-          called = true;
-          status('Timeout pedido: a conversa com o time acontece ao fim deste jogo.');
+        game.clearAbandonedResult(s.id, n);
+        r.canRejoin = true;
+        r.rejoinRequested = false;
+        await stage('left', 'Você saiu para trocar preset. Clique em "Entrar novamente na partida" em Salas & Fila quando estiver pronto.', n, {
+          matchState: 'IN_GAME', seated: false, loaded: false,
+        });
+
+        await waitFor(() => r.rejoinRequested || hostMovedOn(), 60 * 60000, null);
+        if (!current()) stopped();
+        r.canRejoin = false;
+        if (hostMovedOn()) {
+          res = null;
+          break;
         }
-      });
+        r.rejoinRequested = false;
+        await syncProfile();
+        await connectToHost(n, label, r.initialHostAddrs);
+        game.lowerCard();
+        await stage('started', `${label} em andamento (reconectado).`, n, { matchState: 'IN_GAME', seated: true, loaded: true });
+      }
 
       if (!res) {
         status(`Fim do jogo ${n}. Preparando próximo jogo…`, 'MATCH_END');
@@ -1098,36 +1210,35 @@ async function liveRun(s, r) {
         } catch (e) { log('timeout talk:', e.message); }
       }
 
-      // CLEAN TRANSITION BETWEEN CONSECUTIVE MATCHES (fixes match-to-match crashes!)
+      // CLEAN TRANSITION BETWEEN CONSECUTIVE MATCHES (never restarts Rocket League!)
       status(`Fim do jogo ${n}: ${hostGoals} x ${guestGoals} (Série ${w.hostWins} x ${w.guestWins}).${talk} Limpando sessão para o próximo jogo…`, 'MATCH_END');
-      await waitFor(() => false, 4500, null); // brief podium pause
+      await waitFor(() => false, 4500, null);
       if (s.role === 'host') {
         await game.stopCareerBots().catch(() => {});
       } else {
-        // Guest & mates cleanly disconnect from UE3 LAN session BEFORE host opens next map!
         await game.disconnectMatch(current);
       }
       await call('match.cleaned', { scrimId: s.id, game: n }).catch(() => {});
       r.matchState = 'NEXT_MATCH';
       status(`Preparando jogo ${n + 1}…`, 'NEXT_MATCH');
-      // Wait briefly for server cleanup barrier so host never opens Game N+1 while guest is still disconnecting
       await waitFor(() => {
         const ms = matchStates.get(s.id);
         return !ms || ms.game > n || ms.allCleaned || ms.state === 'PREPARING';
       }, 6000, null);
     }
 
-    // Series completed normally!
+    // Series completed normally -> brief podium pause, then return cleanly to RL main lobby (NO game restart!).
     const w = wins();
     r.matchState = 'FINISHED';
     if (mate) {
-      status(`Fim da série: ${w.hostWins} x ${w.guestWins}.`, 'FINISHED');
+      status(`Fim da série: ${w.hostWins} x ${w.guestWins}. Voltando ao lobby do Rocket League…`, 'FINISHED');
     } else {
       status(`Fim da série: ${w.hostWins} x ${w.guestWins}. Enviando placar…`, 'FINISHED');
       await call('scrim.report', { scrimId: s.id, games })
-        .then(() => status(`Placar confirmado: ${r.bestOf > 1 ? `série ${w.hostWins} x ${w.guestWins}` : `${games[0].hostGoals} x ${games[0].guestGoals}`}.`, 'FINISHED'))
+        .then(() => status(`Placar confirmado: ${r.bestOf > 1 ? `série ${w.hostWins} x ${w.guestWins}` : `${games[0].hostGoals} x ${games[0].guestGoals}`}. Voltando ao lobby do jogo…`, 'FINISHED'))
         .catch((e) => status(`Placar não enviado (${e.message}). Envie manualmente abaixo.`, 'FINISHED'));
     }
+    await sleep(3500);
   } catch (e) {
     if (e.stopped || run !== r) return;
     log('live run failed:', e.message);
@@ -1135,21 +1246,181 @@ async function liveRun(s, r) {
     r.matchState = 'FAILED';
     await stage('failed', e.message, r.game, { matchState: 'FAILED' });
   } finally {
-    // GUARANTEED TEARDOWN: prevents ghost runs, leaked sockets, orphaned ONNX bot trees, and transition crashes!
+    // GUARANTEED TEARDOWN: returns Rocket League cleanly to main lobby without closing the game!
     if (run === r) {
       r.active = false;
+      r.canRejoin = false;
       netDiag.transport = 'none';
       try { game.lowerCard(); } catch { /* ignore */ }
       if (!mate) try { game.closeTimeout(); } catch { /* ignore */ }
       if (r.armed) {
         r.armed = false;
-        await game.endMatch({ killBots: s.role === 'host' }).catch(() => {});
+        await game.endMatch({ killBots: s.role === 'host', returnToLobby: true }).catch(() => {});
       }
       stopLive();
       emit('run', runState());
       emit('net', netView());
     }
   }
+}
+
+// ---------- Live Spectator Mode ("Assistir partida" / Spec) ----------
+function stopSpectate(reason = null) {
+  if (!specRun) return;
+  const sr = specRun;
+  sr.active = false;
+  if (reason) sr.msg = reason;
+  const id = sr.scrimId;
+  netDiag.transport = 'none';
+  if (sr.armed) {
+    sr.armed = false;
+    game.endMatch({ killBots: false, returnToLobby: true }).catch(() => {});
+  }
+  stopLive();
+  if (ctlReady && id) call('room.unspectate', { scrimId: id }).catch(() => {});
+  emit('spectate', spectateState());
+  emit('net', netView());
+}
+
+async function startSpectate({ roomId, code, scrimId, password } = {}) {
+  if (run?.active) throw new Error('Você já está jogando uma partida ao vivo neste PC.');
+  stopSpectate();
+  const sr = {
+    scrimId: scrimId ? Number(scrimId) : null,
+    active: true,
+    armed: false,
+    step: 'launching',
+    msg: 'Preparando Rocket League para assistir a partida…',
+    error: null,
+    game: 1,
+    hostName: '',
+    guestName: '',
+  };
+  specRun = sr;
+  emit('spectate', spectateState());
+  const current = () => specRun === sr && sr.active;
+  const setStatus = (step, msg) => {
+    if (!current()) return;
+    sr.step = step;
+    sr.msg = msg;
+    emit('spectate', spectateState());
+  };
+
+  (async () => {
+    try {
+      const ok = await game.prepareGame({ current, status: (m) => setStatus('launching', m) });
+      if (!ok || !current()) return;
+      await syncProfile();
+      const info = await call('room.spectate', {
+        roomId, code, scrimId, password, rlName: game.localName() || undefined,
+      });
+      if (!current()) return;
+      const s = info.scrim;
+      sr.scrimId = s.id;
+      sr.game = Number(info.game) || 1;
+      sr.hostName = s.hostClub?.name || s.host?.handle || 'Azul';
+      sr.guestName = s.guestClub?.name || s.guest?.handle || 'Laranja';
+      if (info.matchState) matchStates.set(s.id, info.matchState);
+      if (s.stages) stagesOf.set(s.id, s.stages);
+      if (s.signals) signalsOf.set(s.id, s.signals);
+
+      // Sync TAB titles (offline career tags of all players + bots) BEFORE joining the arena!
+      const syncSpecTitles = () => {
+        const list = buildRemotesForScrim(s, user?.id, true);
+        const localTitle = game.careerProfile(null)?.title || null;
+        try { game.writeTitles(s, user?.id, list, localTitle); } catch (e) { log('spec titles:', e.message); }
+      };
+      syncSpecTitles();
+
+      if (!s.vsBots && s.link?.password) {
+        await startLive({ scrimId: s.id, role: 'spectator', link: s.link });
+      }
+
+      const joinSpecGame = async (gameNum, fallbackAddrs = []) => {
+        const sigAddr = signalsOf.get(s.id)?.addr;
+        const addrs = (sigAddr?.game === gameNum && sigAddr.addrs?.length)
+          ? sigAddr.addrs
+          : (matchStates.get(s.id)?.hostAddrs?.length ? matchStates.get(s.id).hostAddrs : fallbackAddrs);
+        const directList = game.directHostCandidates(addrs, { includeVpn: true });
+        const relayTarget = live?.joinPort ? { host: '127.0.0.1', port: live.joinPort, kind: 'relay' } : null;
+        const targets = [
+          ...directList.map((ip) => ({ host: ip, port: game.HOST_PORT, kind: 'direct' })),
+          ...(relayTarget ? [relayTarget] : []),
+        ];
+        if (!targets.length) throw new Error('O anfitrião ainda não abriu a arena. Tente novamente em alguns segundos.');
+
+        syncSpecTitles();
+        sr.armed = true;
+        let idx = 0;
+        let to = targets[0];
+        netDiag.transport = to.kind;
+        emit('net', netView());
+        setStatus('joining', `Entrando no Spec de ${sr.hostName} x ${sr.guestName} (${to.kind === 'direct' ? `direto ${to.host}` : 'via relay'})…`);
+        await game.joinSpectate(s, gameNum, to);
+
+        let lastTry = Date.now();
+        for (const end = Date.now() + 90000; Date.now() < end && current();) {
+          if (game.spectatorSeated(s, gameNum)) break;
+          const winMs = to.kind === 'direct' ? 4500 : 12000;
+          if (Date.now() - lastTry >= winMs) {
+            lastTry = Date.now();
+            if (idx + 1 < targets.length) {
+              idx++;
+              to = targets[idx];
+              netDiag.transport = to.kind;
+              emit('net', netView());
+              setStatus('joining', `Alternando conexão do Spec (${to.kind === 'direct' ? `direto ${to.host}` : 'via relay'})…`);
+            }
+            await game.rejoin(to).catch(() => {});
+          }
+          await sleep(150);
+        }
+        if (!current()) return;
+        syncSpecTitles();
+        setStatus('watching', `Assistindo ${sr.hostName} x ${sr.guestName} (Jogo ${gameNum}) em modo Espectador.`);
+      };
+
+      await joinSpecGame(sr.game, info.hostAddrs || []);
+
+      // Follow multi-game series automatically; exit cleanly if user leaves in RL or series finishes.
+      let leftAt = 0;
+      while (current()) {
+        const ms = matchStates.get(s.id);
+        if (ms && ['FINISHED', 'CANCELLED', 'FAILED'].includes(ms.state)) break;
+        const sigAddr = signalsOf.get(s.id)?.addr;
+        if (sigAddr && sigAddr.game > sr.game) {
+          sr.game = sigAddr.game;
+          setStatus('switching', `Indo para o Jogo ${sr.game} no modo Espectador…`);
+          await game.disconnectMatch(current).catch(() => {});
+          if (!current()) break;
+          await joinSpecGame(sr.game, sigAddr.addrs || []);
+          leftAt = 0;
+        } else if (!game.isInGame()) {
+          if (!leftAt) leftAt = Date.now();
+          else if (Date.now() - leftAt >= 2500) {
+            setStatus('left', 'Você saiu do modo Espectador.');
+            break;
+          }
+        } else {
+          leftAt = 0;
+        }
+        await sleep(500);
+      }
+    } catch (e) {
+      if (current()) {
+        sr.error = e.message;
+        sr.msg = e.message;
+        emit('spectate', spectateState());
+        emit('toast', e.message);
+      }
+    } finally {
+      if (specRun === sr) {
+        stopSpectate(sr.error ? null : (sr.msg || 'Modo Espectador encerrado.'));
+      }
+    }
+  })();
+
+  return spectateState();
 }
 
 // ---------- IPC wiring ----------
@@ -1205,6 +1476,34 @@ function init() {
     return { teams: game.botTeams(club), players: game.botPlayers(club) };
   });
   handle('live.run', ({ scrimId }) => startRun(Number(scrimId)));
+  handle('live.rejoin', async ({ scrimId }) => {
+    const id = Number(scrimId || run?.scrimId);
+    if (run?.active && (!id || run.scrimId === id)) {
+      if (run.ask) {
+        run.ask.choice = 'join';
+        return runState();
+      }
+      if (run.canRejoin) {
+        run.rejoinRequested = true;
+        return runState();
+      }
+      return runState();
+    }
+    if (!id) throw new Error('Nenhuma partida ativa para entrar novamente.');
+    const info = await call('match.joinInfo', { scrimId: id });
+    return startRun(info.scrim, { rejoin: true, initialGame: info.game, hostAddrs: info.hostAddrs });
+  });
+  handle('live.leaveForPreset', () => {
+    if (!run?.active) throw new Error('Nenhuma partida ativa.');
+    if (run.role === 'host') throw new Error('O anfitrião hospeda o servidor da partida — troque o preset antes de iniciar ou entre os jogos.');
+    run.leaveRequested = true;
+    return runState();
+  });
+  handle('live.spectate', (args) => startSpectate(args || {}));
+  handle('live.unspectate', () => {
+    stopSpectate('Você saiu do modo Espectador.');
+    return spectateState();
+  });
   handle('live.answer', ({ choice }) => {
     if (!run?.active || !run.ask) throw new Error('Nenhuma partida esperando a sua resposta.');
     run.ask.choice = choice === 'decline' ? 'decline' : 'join';
@@ -1221,6 +1520,7 @@ function init() {
   app.on('before-quit', () => {
     stopPingLoop();
     stopRun();
+    stopSpectate();
     stopLive();
     game.closeSeatIpc();
     try { room?.server?.close(); } catch { /* closed */ }
