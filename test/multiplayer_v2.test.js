@@ -521,6 +521,11 @@ test('Scenario 15: mid-match quit-for-preset rejoin, TAB titles sync, and live S
     await S.ok('room.unspectate', { scrimId });
     const afterUn = await H.ok('match.state', { scrimId });
     assert.equal(afterUn.spectatorCount, 0);
+
+    // room.cancelMatch cancels active scrim and immediately unlocks room back to LOBBY
+    const unlockedRoom = await H.ok('room.cancelMatch');
+    assert.equal(unlockedRoom.activeScrimId, null);
+    assert.equal(unlockedRoom.status, 'LOBBY');
   } finally {
     await srv.shutdown();
   }

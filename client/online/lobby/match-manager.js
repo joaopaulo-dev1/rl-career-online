@@ -297,6 +297,15 @@ function createMatchManager(deps) {
     for (const uid of sess.spectators?.keys() || []) {
       push(uid, 'spectateEnd', { scrimId: Number(scrimId), state: finalState });
     }
+    if (sess.roomId) {
+      const r = rooms.get(sess.roomId);
+      if (r && r.activeScrimId === Number(scrimId)) {
+        r.activeScrimId = null;
+        r.status = 'LOBBY';
+        for (const m of r.members.values()) m.ready = false;
+        broadcastRoom(r);
+      }
+    }
     sessions.delete(Number(scrimId));
     broadcastLiveList();
     broadcastRoomList();
@@ -878,6 +887,24 @@ function createMatchManager(deps) {
       broadcastRoomList();
       broadcastLiveList();
       return { room: roomView(r), match: sessionView(sess), scrimId };
+    },
+    'room.cancelMatch': (u) => {
+      const rid = userRoom.get(u.id);
+      const r = rid && rooms.get(rid);
+      if (!r) throw new ApiError('not_found', 'Você não está em uma sala.');
+      const activeId = r.activeScrimId;
+      if (activeId) {
+        try { cancelScrim(activeId); } catch { /* ignore */ }
+        closeSession(activeId, 'CANCELLED');
+      }
+      r.activeScrimId = null;
+      r.status = 'LOBBY';
+      r.updatedAt = now();
+      for (const m of r.members.values()) m.ready = false;
+      broadcastRoom(r);
+      broadcastRoomList();
+      broadcastLiveList();
+      return roomView(r);
     },
     'room.spectate': (u, { roomId, code, scrimId, password, rlName } = {}) => {
       let targetScrimId = scrimId != null ? Number(scrimId) : null;

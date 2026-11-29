@@ -32,7 +32,7 @@ const ALLOWED_CALLS = new Set([
   'club.save', 'club.of', 'club.logo', 'club.invite', 'club.respond', 'club.remove', 'club.leave',
   'scrim.invite', 'scrim.bots', 'scrim.respond', 'scrim.cancel', 'scrim.report', 'scrim.list',
   'room.list', 'room.current', 'room.create', 'room.join', 'room.leave', 'room.team', 'room.ready', 'room.start', 'room.close',
-  'room.spectate', 'room.unspectate',
+  'room.cancelMatch', 'room.spectate', 'room.unspectate',
   'match.liveList', 'match.joinInfo', 'match.state', 'match.ready', 'match.gameEnd', 'match.cleaned',
   'matchmaking.join', 'matchmaking.leave', 'matchmaking.status',
   'career.get', 'career.create', 'career.join', 'career.leave', 'career.start', 'career.play', 'career.end', 'career.logo',
@@ -189,7 +189,6 @@ async function signIn() {
 }
 
 function goToRoom(origin) {
-  if (run?.active) throw new Error('Tem uma partida ao vivo rodando: pare ela antes de trocar de servidor/sala.');
   stopRun();
   stopSpectate();
   stopLive();
@@ -1516,6 +1515,19 @@ function init() {
       await call('scrim.stage', { scrimId: id, stage: 'failed', msg: 'O adversário parou a partida.' }).catch(() => {});
     }
     return runState();
+  });
+  handle('live.forceCancel', async ({ scrimId, cancelRoom = false } = {}) => {
+    const id = Number(scrimId || run?.scrimId || specRun?.scrimId || 0);
+    const wasHost = run?.role === 'host';
+    stopRun('Cancelado por você.');
+    stopSpectate('Cancelado por você.');
+    stopLive();
+    await game.endMatch({ killBots: wasHost, returnToLobby: true }).catch(() => {});
+    if (ctlReady) {
+      if (id) await call('scrim.cancel', { scrimId: id }).catch(() => {});
+      if (cancelRoom) await call('room.cancelMatch').catch(() => {});
+    }
+    return { run: runState(), spectate: spectateState() };
   });
   app.on('before-quit', () => {
     stopPingLoop();

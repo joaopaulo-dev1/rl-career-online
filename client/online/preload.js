@@ -448,8 +448,12 @@ function start() {
     if (!st.loggedIn) return `<div class="doc-page">${authCard()}</div>`;
     if (!st.connected) return `<div class="doc-page"><div class="card doc-card"><div class="card-h">Modo online<span class="card-meta">${st.reconnecting ? 'Reconectando…' : 'Desconectado'}</span></div><div class="card-b">
       <p class="doc-intro ${st.error ? 'rlo-warn' : ''}">${st.error ? esc(st.error) : st.room.at ? 'Conectando ao servidor/sala…' : 'Abrindo a sua sala…'}</p>
-      <div class="doc-actions"><button class="btn primary" data-act="reconnect">Tentar reconectar agora</button>${st.room.at ? '<button class="btn ghost" data-act="leave-room">Voltar para minha sala local</button>' : ''}</div>
-      ${roomSection()}</div></div></div>`;
+      <div class="doc-actions">
+        <button class="btn primary" data-act="reconnect">Tentar reconectar agora</button>
+        ${st.room.at ? '<button class="btn ghost" data-act="leave-room">Voltar para minha sala local</button>' : ''}
+        <button class="btn ghost" data-act="live-force-cancel"${isBusy('cancel-all') ? ' disabled' : ''}>Cancelar scrim / Destravar</button>
+      </div>
+      ${roomSection(true)}</div></div></div>`;
     const done = onlineScrims().filter((s) => s.status === 'done');
     const wins = done.filter(won).length;
     const online = st.friends.filter((f) => f.status === 'friend' && f.online).length;
@@ -490,20 +494,23 @@ function start() {
   // ----- Centralized Rooms & Matchmaking Lobby -----
   function rejoinBannerHtml() {
     const myLive = st.scrims.find((s) => s.mode === 'live' && ['live', 'disputed'].includes(s.status));
-    if (!myLive) return '';
-    const r = st.run?.scrimId === myLive.id ? st.run : null;
-    const canRejoin = !r?.active || r.canRejoin || r.asking;
-    if (!canRejoin) return '';
+    const r = myLive && st.run?.scrimId === myLive.id ? st.run : st.run;
+    if (!myLive && !r?.active) return '';
+    const canRejoin = !!myLive && (!r?.active || r.canRejoin || r.asking);
+    const title = myLive ? `${myLive.hostClub?.name || 'Azul'} x ${myLive.guestClub?.name || 'Laranja'}` : 'Partida ativa';
     const msg = r?.canRejoin
       ? 'Você saiu da partida para trocar preset. Quando terminar na garagem, clique abaixo para voltar direto sem reiniciar o jogo.'
       : r?.asking
         ? 'A partida está esperando você confirmar a entrada (aproveite para trocar preset e clique quando estiver pronto).'
-        : 'Você tem uma partida ao vivo em andamento. Clique abaixo para reconectar direto.';
+        : canRejoin
+          ? 'Você tem uma partida ao vivo em andamento. Clique abaixo para reconectar direto ou cancelar se bugou.'
+          : (r?.msg || 'Partida ao vivo em andamento. Se travar ou bugar, clique em Cancelar scrim.');
     return `<section class="doc-section rlo-ask">
-      <h2 class="doc-section-title">Partida em andamento · ${esc(myLive.hostClub?.name || 'Azul')} x ${esc(myLive.guestClub?.name || 'Laranja')}</h2>
+      <h2 class="doc-section-title">Partida em andamento · ${esc(title)}</h2>
       <p class="doc-intro">${esc(msg)}</p>
       <div class="doc-actions">
-        <button class="btn primary" data-act="live-rejoin" data-id="${myLive.id}"${isBusy('live-rejoin') ? ' disabled' : ''}>Entrar novamente na partida</button>
+        ${canRejoin ? `<button class="btn primary" data-act="live-rejoin" data-id="${myLive.id}"${isBusy('live-rejoin') ? ' disabled' : ''}>Entrar novamente na partida</button>` : ''}
+        <button class="btn ghost" data-act="live-force-cancel" data-id="${myLive?.id || r?.scrimId || ''}"${isBusy('cancel-all') ? ' disabled' : ''}>Cancelar scrim / Destravar</button>
         <button class="btn ghost" data-act="view" data-view="scrims">Ver detalhes da scrim</button>
       </div>
     </section>`;
@@ -565,6 +572,7 @@ function start() {
             <button class="btn ${me?.team === 'orange' ? 'primary' : 'ghost'} rlo-sm" data-act="room-team" data-v="orange">Time Laranja</button>
             <button class="btn ${me?.ready ? 'primary' : ''}" data-act="room-ready">${me?.ready ? '✓ Pronto' : 'Marcar Pronto'}</button>
             ${isOwner ? `<button class="btn primary" data-act="room-start"${r.memberCount < 2 || r.activeScrimId || isBusy('room-start') ? ' disabled' : ''}>Iniciar Partida</button>` : ''}
+            ${r.activeScrimId || (r.status && r.status !== 'LOBBY') ? `<button class="btn ghost" data-act="room-cancel-match"${isBusy('cancel-all') ? ' disabled' : ''}>Cancelar partida / Destravar sala</button>` : ''}
             ${canSpecRoom ? `<button class="btn primary" data-act="room-spectate-id" data-id="${r.id}"${isBusy('spectate') ? ' disabled' : ''}>Assistir partida (Spec)</button>` : ''}
             <button class="btn ghost" data-act="room-leave">Sair da sala</button>
             ${isOwner ? '<button class="btn ghost" data-act="room-close">Fechar sala</button>' : ''}
@@ -603,7 +611,8 @@ function start() {
             <div class="offer-text"><div class="offer-name">${esc(m.hostClubName || m.hostHandle)} x ${esc(m.guestClubName || m.guestHandle)} <small>[${esc(m.code)}]</small>${m.hasPassword ? ' 🔒' : ''}</div>
               <div class="offer-sub">Jogo ${m.game} · MD${m.bestOf} (${m.hostWins}-${m.guestWins}) · ${esc(m.state)}${m.spectatorCount ? ` · ${m.spectatorCount} assistindo` : ''}</div></div>
             <div class="offer-act">${isMine
-              ? `<button class="btn primary rlo-sm" data-act="live-rejoin" data-id="${m.scrimId}"${isBusy('live-rejoin') ? ' disabled' : ''}>Entrar novamente</button>`
+              ? `<button class="btn primary rlo-sm" data-act="live-rejoin" data-id="${m.scrimId}"${isBusy('live-rejoin') ? ' disabled' : ''}>Entrar novamente</button>
+                 <button class="btn ghost rlo-sm" data-act="live-force-cancel" data-id="${m.scrimId}"${isBusy('cancel-all') ? ' disabled' : ''}>Cancelar scrim</button>`
               : `<button class="btn primary rlo-sm" data-act="scrim-spectate" data-id="${m.scrimId}"${isBusy('spectate') ? ' disabled' : ''}>Assistir partida</button>`}</div>
           </div>`;
         }).join('') : '<p class="doc-intro">Nenhuma partida ao vivo acontecendo agora.</p>'}
@@ -791,7 +800,7 @@ function start() {
   }
 
   // Where this Hub is: its own room (with the address to pass on) or a friend's.
-  function roomSection() {
+  function roomSection(compact = false) {
     const r = st.room;
     const addr = r.addrs[0] ? `${r.addrs[0]}` : '';
     const own = r.error ? `<p class="doc-intro rlo-warn">Sua sala não abriu: ${esc(r.error)}</p>`
@@ -802,7 +811,7 @@ function start() {
     const recent = r.recent.filter((x) => x !== r.at);
     return `<section class="doc-section"><h2 class="doc-section-title">Servidor Dedicado / Sala Online</h2>
       ${r.at ? `<p class="doc-intro">Conectado em: <b>${esc(r.at.replace(/^https?:\/\//, ''))}</b> (${st.serverMode === 'dedicated' ? 'Servidor Dedicado' : 'Sala'}).</p>
-        <div class="doc-actions"><button class="btn" data-act="leave-room">Voltar para minha sala local</button><button class="btn ghost" data-act="reconnect">Reconectar</button></div>` : `${own}${r.defaultDedicated ? `<div class="doc-actions"><button class="btn primary rlo-sm" data-act="join-room" data-ip="${esc(r.defaultDedicated)}">Conectar ao Servidor Dedicado padrão</button></div>` : ''}`}
+        ${compact ? '' : '<div class="doc-actions"><button class="btn" data-act="leave-room">Voltar para minha sala local</button><button class="btn ghost" data-act="reconnect">Reconectar</button></div>'}` : `${own}${r.defaultDedicated ? `<div class="doc-actions"><button class="btn primary rlo-sm" data-act="join-room" data-ip="${esc(r.defaultDedicated)}">Conectar ao Servidor Dedicado padrão</button></div>` : ''}`}
       <div class="rlo-addrow"><label class="field"><span>Conectar a servidor dedicado (URL/domínio) ou sala (IP)</span><input data-key="room-ip" id="rlo-room-ip" placeholder="Ex: https://meu-servidor.com ou 26.12.34.56" maxlength="120" /></label>
         <button class="btn primary" data-act="join-room" ${isBusy('room-connect') ? 'disabled' : ''}>Conectar</button></div>
       ${recent.length ? `<div class="doc-actions">${recent.map((x) => `<button class="btn ghost rlo-sm" data-act="join-room" data-ip="${esc(x.replace(/^https?:\/\//, ''))}">${esc(x.replace(/^https?:\/\//, ''))}</button>`).join('')}</div>` : ''}
@@ -1672,6 +1681,7 @@ function start() {
         ${running && s.role !== 'host' && !r.canRejoin && !asking ? '<button class="btn" data-act="live-leave-preset">Trocar preset (sair temporariamente)</button>' : ''}
         ${running ? '<button class="btn ghost" data-act="live-cancel">Parar</button>'
           : `<button class="btn primary" data-act="live-rejoin" data-id="${s.id}">${failed ? 'Tentar de novo / Entrar novamente' : 'Abrir o jogo e a partida'}</button>`}
+        <button class="btn ghost" data-act="live-force-cancel" data-id="${s.id}"${isBusy('cancel-all') ? ' disabled' : ''}>Cancelar scrim</button>
       </div>
       ${mate ? '' : `<div class="rlo-idrow">
         <label class="field rlo-num"><span>${bo > 1 ? 'Vitórias ' : ''}${esc(s.hostClub?.abbrev || 'Azul')}</span><input data-key="rh-${s.id}" id="rlo-rh-${s.id}" type="number" min="0" max="50" value="${s.myReport?.hostGoals ?? ''}" /></label>
@@ -1979,6 +1989,25 @@ function start() {
       case 'room-ready': return run(async () => { st.activeRoom = await call('room.ready'); }, 'room-ready');
       case 'room-leave': return run(async () => { await call('room.leave'); st.activeRoom = null; st.roomList = await getRooms(); }, 'room-leave');
       case 'room-close': return run(async () => { await call('room.close'); st.activeRoom = null; st.roomList = await getRooms(); toast('Sala encerrada.'); }, 'room-close');
+      case 'room-cancel-match': return run(async () => {
+        const res = await api('live.forceCancel', { scrimId: st.activeRoom?.activeScrimId || 0, cancelRoom: true });
+        if (res) { st.run = res.run; st.spectate = res.spectate; }
+        st.activeRoom = await getCurrentRoom();
+        const [l, lm] = await Promise.all([getRooms(), getLiveMatches()]);
+        st.roomList = l; st.liveMatches = lm;
+        toast('Partida cancelada e sala destravada!');
+      }, 'cancel-all');
+      case 'live-force-cancel': return run(async () => {
+        const res = await api('live.forceCancel', { scrimId: id || st.run?.scrimId || 0, cancelRoom: !!st.activeRoom?.activeScrimId });
+        if (res) { st.run = res.run; st.spectate = res.spectate; }
+        if (st.connected) {
+          st.scrims = await call('scrim.list').catch(() => st.scrims);
+          st.activeRoom = await getCurrentRoom();
+          const [l, lm] = await Promise.all([getRooms(), getLiveMatches()]);
+          st.roomList = l; st.liveMatches = lm;
+        }
+        toast('Scrim/partida cancelada e destravada!');
+      }, 'cancel-all');
       case 'room-start': return run(async () => {
         const out = await call('room.start', {}, `rs-${st.activeRoom?.id}-${Date.now()}`);
         if (out?.room) st.activeRoom = out.room;
