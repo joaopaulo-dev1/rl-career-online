@@ -823,7 +823,36 @@ function withTactics(car, file) {
   const toml = fs.readFileSync(car.botToml, 'utf8');
   const m = /b64decode\('([A-Za-z0-9+/=]+)'\)/.exec(toml);
   if (!m) return car;
-  const script = `import os\nos.environ['RLCAREER_TACTICS']=${JSON.stringify(file)}\n${Buffer.from(m[1], 'base64').toString('utf8')}`;
+  let inner = Buffer.from(m[1], 'base64').toString('utf8');
+
+  // FPS OPTIMIZATION (zero skill loss):
+  // The Hub's "switch" relay spawns 2-4 neural-network bot processes per car simultaneously
+  // (13+ CPU bots in a 3v3!) just to swap which one drives at each kickoff. Picking 1 bot
+  // from the switch list per game preserves 100% of its exact skill, tactics, delay & form
+  // while cutting CPU load by ~65% (5 bots total instead of 13+ competing with Rocket League).
+  const mArgv = /sys\.argv=json\.loads\(base64\.b64decode\('([A-Za-z0-9+/=]+)'\)\)/.exec(inner);
+  if (mArgv) {
+    try {
+      const argv = JSON.parse(Buffer.from(mArgv[1], 'base64').toString('utf8'));
+      if (Array.isArray(argv) && argv.length >= 2 && /relay\.py$/i.test(String(argv[0])) && /\.relay\.json$/i.test(String(argv[1])) && fs.existsSync(argv[1])) {
+        const spec = JSON.parse(fs.readFileSync(argv[1], 'utf8'));
+        if (Array.isArray(spec?.switch) && spec.switch.length > 1) {
+          const picked = spec.switch[Math.floor(Math.random() * spec.switch.length)];
+          const singleSpec = { ...picked, ...(spec.seed !== undefined ? { seed: spec.seed } : {}) };
+          const singleRelayPath = onlineDir('bots', path.basename(argv[1]));
+          fs.mkdirSync(path.dirname(singleRelayPath), { recursive: true });
+          fs.writeFileSync(singleRelayPath, JSON.stringify(singleSpec, null, 1));
+          const newArgv = [argv[0], singleRelayPath, ...argv.slice(2)];
+          const newArgvB64 = Buffer.from(JSON.stringify(newArgv), 'utf8').toString('base64');
+          inner = inner.replace(mArgv[1], newArgvB64);
+        }
+      }
+    } catch (e) {
+      log('switch single-bot optimize skipped:', e.message);
+    }
+  }
+
+  const script = `import os\nos.environ['RLCAREER_TACTICS']=${JSON.stringify(file)}\n${inner}`;
   const out = onlineDir('bots', path.basename(car.botToml));
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, toml.replace(m[1], Buffer.from(script, 'utf8').toString('base64')));
